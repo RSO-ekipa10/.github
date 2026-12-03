@@ -9,7 +9,7 @@ Shared files of the RSO-ekipa10 organization (project Chance).
 | `.github/workflows/lint.yml` | Lints this repository's workflows on pull requests and on `main` |
 | `workflow-templates/` | Starter workflow for a new service, offered under *Actions > New workflow* in the organization's repositories |
 | `PULL_REQUEST_TEMPLATE.md` | Default pull request checklist for repositories that have none of their own |
-| `.github/CODEOWNERS` | Pipeline changes are reviewed by the other team member |
+| `.github/dependabot.yml`, `.github/CODEOWNERS` | Weekly action updates; the team members who own the pipeline |
 
 ## The shared pipeline
 
@@ -17,7 +17,7 @@ Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipe
 
 | Event | Jobs | What happens |
 |---|---|---|
-| Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), `helm lint` and a schema check of the chart with the dev and prod values, image build without a push |
+| Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
 | Push to `main` | `test` → `build` → `deploy` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; Helm deploys exactly that image (by digest) to the `prod` namespace on AKS with `--rollback-on-failure --wait`; `helm test` runs the smoke test, and a failed smoke test rolls the release back to the previous revision |
 | Manual run (`workflow_dispatch`) | `deploy` | deploys the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
 
@@ -69,6 +69,22 @@ With `format()` the key stays in the caller even when the secret is missing, so 
 - `secret-values` keeps a value out of the public logs only. Helm still stores it: in the release history (the release Secrets `sh.helm.release.v1.<service>.v<N>` in the namespace, shown by `helm get values`) and in the rendered objects (the gateway's Issuer carries the address in `spec.acme.email`), readable by everyone who may read Secrets or those objects in the namespace. Credentials (passwords, tokens, keys) therefore stay in `<SERVICE>_ENV` (the Secret `<service>-env`), which Helm never sees.
 - The two copies of the step must stay equal; the `lint` workflow compares them.
 
+### Prod values hold no local address
+
+The step "Prod values hold no local address" (test job, after the chart lint) stops a chart whose prod values still point at a developer's machine. It reads the values exactly as the deploy passes them (the chart's `values.yaml`, `values-prod.yaml`, then the `host-values`, `set-values` and `secret-values` lines, then the image values): a copy of the chart in `$RUNNER_TEMP` gets one more template that prints `.Values` as JSON, and only that document is rendered (`helm template --show-only`). Subchart defaults are part of `.Values`, so they are checked too.
+
+- Every string value holding a loopback or unspecified address as a whole token fails the job with its key path and value (`env.AUTH_ISSUER=http://localhost:8081/realms/chance`; a multi-line value shows only the lines with the address; a value from `secret-values`, or the copy of a `global.*` one in a subchart, is never shown). Caught: `localhost`, `localhost.localdomain`, `ip6-localhost`, `ip6-loopback`, a `.localhost` host, `127.x` in long and short forms (`127.0.0.1`, `127.1`), `0.0.0.0`, `0` as a URL host (`http://0:8080`), `::1`, `[0:0:0:0:0:0:0:1]`, `[::]`. Network ranges and look-alikes pass: `127.0.0.0/8`, `0.0.0.0/0`, `::1/128`, `localhostname`, `localhost.example.org`, `v127.1`, `127.1.2.3.4`, `fe80::1`, `std::vector`, `http://10:80`.
+- A value that is right to be local (a sidecar or probe in the same Pod, a listen address) is listed in the chart folder's `prod-local-allow.txt` (`helm/prod-local-allow.txt`), one key path and a reason per line; empty lines and `#` lines are skipped, and a line without a reason fails:
+
+  ```text
+  # KEY.PATH                                   REASON
+  grafana.sidecar.dashboards.reloadURL          the dashboard sidecar calls Grafana in the same Pod
+  prometheus.scrapeConfigs.prometheus.static_configs[0].targets[0]   Prometheus scrapes itself
+  ```
+
+  Paths are written as the error prints them: keys joined with `.`, list items as `[N]`. A listed path whose value no longer holds a local address gives a warning (remove the line).
+- The chart must not have its own template `templates/zz-ci-prod-values.yaml` (the check adds one of that name).
+
 ### Third-party charts and CRDs before the chart (`prerequisite-manifests`, `prerequisite-charts`)
 
 A repository whose chart needs other parts in the cluster (the gateway: the Gateway API CRDs, cert-manager and Traefik) lists them, and the pipeline installs them before the repository's own chart on every deploy:
@@ -107,6 +123,7 @@ A repository whose chart needs other parts in the cluster (the gateway: the Gate
   - `envFrom` with the `secretRef` `<service>-env` and `optional: true` (the Secret exists only when the organization secret is set)
   - a `helm test` hook in `templates/tests/` that calls the service's health endpoint; it must not mount `<service>-env` or print its environment or configuration, because `helm test --logs` writes to the public deploy log
 - organization settings visible to the repository: the variables `DOCKERHUB_USERNAME`, `AZURE_CLIENT_ID` and, for a repository that passes `host-values`, `PUBLIC_HOST`, and the variables its `set-values` lines read; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them), the secrets its `secret-values` lines read (the gateway: `ACME_EMAIL`) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
+- no local address in the prod values, or the pod-local ones listed in `helm/prod-local-allow.txt` ("Prod values hold no local address")
 
 ### A chart without an image (`build-image: false`)
 
