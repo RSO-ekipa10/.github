@@ -1,9 +1,68 @@
-# **Chance**: večnajemniška oblačna platforma za zasebne binarne napovedne trge
+# RSO-ekipa10/.github
 
-Organizacija bi pogosto rada izvedela, kaj njeni člani zares mislijo o prihodnjih dogodkih, na primer ali bo projekt dokončan do marca. Ankete so za to slabo merilo, ker odgovor nikogar nič ne stane. Napovedni trg vprašanje spremeni v trgovanje: udeleženci kupujejo delnice DA ali NE po ceni od 0,01 do 0,99, ob razrešitvi vsaka zmagovalna delnica izplača 1,00 kredita, poražena pa nič, zato cena pove, kako verjeten se izid zdi skupini. Obstoječe platforme so javne ali temeljijo na kriptovalutah, zasebnih trgov znotraj organizacije pa ne ponujajo.
+Shared files of the RSO-ekipa10 organization (project Chance).
 
-Chance je oblačna platforma za več najemnikov: vsaka organizacija (najemnik) ima svoje ločene trge, člane, kredite in skrbnike. Člani kredite polnijo in dvigujejo prek simuliranega plačilnega ponudnika. Skrbnik ustvari trg in ga financira z lastnimi krediti; z njimi avtomatski vzdrževalec trga (bot) v knjigi naročil drži limitna naročila na strani DA in NE, člani pa proti njim kupujejo s tržnimi naročili. Ko je trg razrešen, sistem zmagovalcem sam izplača dobitke, ustvarjalcu trga pa vrne, kar je botu ostalo. Krediti nimajo realne vrednosti.
+| Path | What it is |
+|---|---|
+| `profile/README.md` | The organization profile on <https://github.com/RSO-ekipa10> (in Slovenian) |
+| `.github/workflows/service-ci-cd.yml` | The shared CI/CD pipeline that every service repository calls |
+| `.github/workflows/lint.yml` | Lints this repository's workflows on pull requests and on `main` |
+| `workflow-templates/` | Starter workflow for a new service, offered under *Actions > New workflow* in the organization's repositories |
+| `PULL_REQUEST_TEMPLATE.md` | Default pull request checklist for repositories that have none of their own |
+| `.github/CODEOWNERS` | Pipeline changes are reviewed by the other team member |
 
-Platforma je sestavljena iz sedmih mikrostoritev na Kubernetesu (Azure AKS), ki se sporazumevajo prek REST in dogodkov v posredniku sporočil. Z njo prikažemo ključne koncepte porazdeljenih sistemov: sage s kompenzacijo, dogodkovno komunikacijo, Event Sourcing in CQRS, idempotentnost, izolacijo najemnikov in odpornost na napake.
+## The shared pipeline
 
-Projekt pri predmetu Računalniške storitve v oblaku, 2026.
+Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipeline`, that calls `service-ci-cd.yml`. The branch ruleset requires its check `pipeline / test`.
+
+| Event | Jobs | What happens |
+|---|---|---|
+| Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), `helm lint` and a schema check of the chart with the dev and prod values, image build without a push |
+| Push to `main` | `test` → `build` → `deploy` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; Helm deploys exactly that image (by digest) to the `prod` namespace on AKS with `--rollback-on-failure --wait`; `helm test` runs the smoke test, and a failed smoke test rolls the release back to the previous revision |
+| Manual run (`workflow_dispatch`) | `deploy` | deploys the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
+
+The deploy logs in to Azure with OIDC (no stored cloud password), runs in the GitHub environment `production` (only `main` may deploy) and never runs two deploys of one service at the same time. If an earlier deploy was interrupted and left the Helm release stuck in `pending-*`, it stops before changing anything and prints the command that fixes it.
+
+Queued runs: a newer push to a pull request cancels its older run. On `main` (pushes and manual runs) a newer run never cancels a running one, but GitHub keeps only one waiting run per group: a newer run replaces the waiting one, so the newest commit wins. A replaced merge is not built (it shows as cancelled) and its changes ship with the newer commit. A manual run from another branch has its own group and deploys nothing.
+
+### Application settings
+
+An organization secret named after the service (for example `MARKETS_ENV`, lines of `KEY=value`) becomes the Kubernetes Secret `<service>-env`. Without it the Secret is left as it is.
+
+- Only secret settings go there; everything else belongs in `values-prod.yaml`. The deploy masks every single value in its log, so an ordinary short value would disappear from the whole deploy log.
+- The deploy writes a hash of the whole secret (never the values) into the Pod annotation `checksum/app-env`, so the Pods restart exactly when a setting changes.
+- A rollback (after a failed smoke test, or a manual run with an older `sha`) restores the image and the chart only. The Secret keeps its current settings: to undo a settings change, change the organization secret back and run the workflow by hand.
+
+### What a service repository needs
+
+- `package.json` with the scripts `lint`, `typecheck` and `test` (the test runner runs once and accepts `--coverage`, for example `vitest run`) and a committed `package-lock.json`
+- a `Dockerfile` in the repository root
+- a public Docker Hub repository `<DOCKERHUB_USERNAME>/<service>`: the cluster and the image lookup of a manual run pull without credentials (set *Settings > Default privacy* on Docker Hub to Public before the first push, or create the repository as public by hand)
+- a Helm chart in `helm/` with `values-dev.yaml` and `values-prod.yaml`, with:
+  - the image values `image.repository`, `image.tag` and `image.digest` (the Deployment uses `repository@digest` when the digest is set, otherwise `repository:tag`)
+  - `podAnnotations: {}` in `values.yaml`, rendered into the Pod template of the Deployment (`spec.template.metadata.annotations`, via `with .Values.podAnnotations` and `toYaml . | nindent 8`)
+  - `envFrom` with the `secretRef` `<service>-env` and `optional: true` (the Secret exists only when the organization secret is set)
+  - a `helm test` hook in `templates/tests/` that calls the service's health endpoint; it must not mount `<service>-env` or print its environment or configuration, because `helm test --logs` writes to the public deploy log
+- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME` and `AZURE_CLIENT_ID`; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
+
+## Changing the pipeline
+
+A change goes through a pull request whose check `actionlint` passes and which the other team member reviews (`.github/CODEOWNERS`). For now this is a team convention: this repository has no branch ruleset, so nothing enforces it. Worth adding later: a ruleset on the default branch that requires a pull request, the check `actionlint` and a code-owner review, and a tag ruleset that keeps `v*` tags from being moved or deleted.
+
+A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin the shared workflow to the commit SHA of a release tag, so a change reaches a service only when its Dependabot pull request (or a manual bump) is merged. Until then the services call `@main` and every merge here reaches them at their next run. Pinning to a tag:
+
+1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
+2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
+
+### Tool versions
+
+Dependabot only moves pinned actions (and, in the services, the pinned shared workflow). It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE` and `KUBECONFORM_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
+
+```sh
+docker buildx imagetools inspect docker.io/rhysd/actionlint:<tag> --format '{{.Manifest.Digest}}'
+docker buildx imagetools inspect ghcr.io/yannh/kubeconform:<tag> --format '{{.Manifest.Digest}}'
+```
+
+### Organization Actions policy (optional, not enabled)
+
+SHA pinning and the short list of action owners are checked in review, not enforced. An organization owner can enforce both in *Organization settings > Actions > General > Policies*: choose "Allow RSO-ekipa10, and select non-RSO-ekipa10, actions and reusable workflows", allow GitHub's own actions (`actions/*`, `github/*`), allow the patterns `docker/*` and `azure/*` (plus `hashicorp/*` and `terraform-linters/*` for the infrastructure repository), and tick "Require actions to be pinned to a full-length commit SHA". Turn it on only after every service calls the shared workflow at a commit SHA instead of `@main`, and check that the next runs still start.

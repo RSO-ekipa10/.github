@@ -1,0 +1,16 @@
+{
+  "name": "Chance service CI/CD",
+  "description": "Runs the shared pipeline: checks on pull requests; on main one image build pushed to Docker Hub and a Helm deploy to AKS with a smoke test and rollback.",
+  "iconName": "octicon rocket",
+  "categories": [
+    "Continuous integration",
+    "Deployment",
+    "TypeScript",
+    "Kubernetes",
+    "Helm"
+  ],
+  "filePatterns": [
+    "^package\\.json$",
+    "^Dockerfile$"
+  ]
+}

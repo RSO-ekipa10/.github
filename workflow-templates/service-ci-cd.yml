@@ -1,0 +1,54 @@
+# CI/CD of a Chance service. The steps are in the organization's shared workflow
+# (RSO-ekipa10/.github, .github/workflows/service-ci-cd.yml); this file only decides when it runs
+# and with which settings. Save it as .github/workflows/ci-cd.yml and keep the job id "pipeline":
+# the branch ruleset requires the check "pipeline / test".
+name: ci-cd
+
+on:
+  pull_request:
+  push:
+    branches: [$default-branch]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Redeploy or roll back to the image of this full commit SHA of main (empty = newest commit)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pull requests: a newer push cancels the older run. Pushes to main and manual runs on main
+  # share one group and never cancel a running run, since a killed "helm upgrade" leaves the
+  # release stuck. A group keeps only one waiting run, so a newer merge or manual run replaces
+  # the waiting one and the newest commit wins: the replaced merge is not built (shown as
+  # cancelled, its changes ship with the newer commit), and a manual run with an empty sha only
+  # works once the newest commit of main is built. A manual run on another branch has its own
+  # group and deploys nothing.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') && github.ref || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pipeline:
+    permissions:
+      contents: read
+      id-token: write # used only by the shared deploy job (OIDC login to Azure)
+    # Pin to the commit SHA of the newest release tag of the shared workflow, with the tag as a
+    # comment (gh api repos/RSO-ekipa10/.github/commits/<tag> --jq .sha):
+    #   uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # <tag>
+    # @main only until the first release tag exists.
+    uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@main
+    with:
+      service: ${{ github.event.repository.name }}
+      dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
+      azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
+      sha: ${{ inputs.sha }}
+    secrets:
+      # Named secrets, no "inherit": the shared workflow gets nothing else.
+      dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
+      azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }} # secrets, so the public logs mask them
+      azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # SERVICE_ENV becomes <SERVICE>_ENV (for example MARKETS_ENV); drop the line if the service has none.
+      app-env: ${{ secrets.SERVICE_ENV }}
