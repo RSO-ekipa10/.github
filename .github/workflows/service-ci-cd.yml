@@ -1188,11 +1188,17 @@ jobs:
             exit 0
           fi
           # GitHub masks the secret as a whole, not each value in it, and "helm test --logs" or an
-          # error message could print a single value.
+          # error message could print a single value. The runner reads %25, %0D and %0A in a command
+          # as %, CR and LF: escape them first (as @actions/core does), so a value with % or CR is
+          # masked as it is.
           while IFS= read -r line; do
             [[ "$line" == *=* && "$line" != '#'* ]] || continue
             value=${line#*=}
-            if [[ -n "$value" ]]; then echo "::add-mask::$value"; fi
+            if [[ -n "$value" ]]; then
+              mask=${value//%/%25}
+              mask=${mask//$'\r'/%0D}
+              echo "::add-mask::${mask//$'\n'/%0A}"
+            fi
           done <<< "$APP_ENV"
           umask 077
           env_file="$RUNNER_TEMP/$SERVICE.env"
