@@ -47,7 +47,27 @@ Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own
 - Each `KEY=TEMPLATE` line becomes `--set-string KEY=<template with {host} replaced>` for the chart checks with the prod values and for the deploy; the dev values keep their local addresses. Empty lines and lines starting with `#` are skipped.
 - The step "Host-dependent values (prod)" checks every line first: the host must be a lowercase name with a dot (no scheme, port or path), a key a value path (`env.AUTH_ISSUER`; `image`, `podAnnotations` and every key inside them are refused, the pipeline sets those itself), and a template may hold only letters, digits, `{host}` and `. _ ~ : / ? # @ % = + -` (so `--set-string` never splits it and the shell never reads it; a URL with `&` cannot be listed). The host values come before the pipeline's own values, so those always win.
 - The deploy stops with "set the organization variable PUBLIC_HOST" when a repository lists `host-values` and the variable is missing. The test job (Dependabot and fork pull requests get no organization variables) then checks every line with the stand-in host `public-host.invalid` and warns. The chart's `values.schema.json` still refuses a key the chart does not have.
-- The two copies of the step (test and deploy job) must stay equal: the `lint` workflow of this repository fails when they differ. It compares the whole step (script, `if:`, name, `env`) except the one `env` key that differs on purpose (`REQUIRE_HOST`) and without YAML comments.
+- The two copies of the step (test and deploy job) must stay equal: the `lint` workflow of this repository fails when they differ. It compares the whole step (script, `if:`, name, `env`) except the one `env` key that differs on purpose (`REQUIRE_HOST` here, `REQUIRE_VALUES` in "Deploy-time values (prod)") and without YAML comments; the same holds for the two other duplicated steps below.
+
+### More prod values from organization variables and secrets (`set-values`, `secret-values`)
+
+A chart value that is not host-based but must not be a literal in a public repository comes, one `KEY=VALUE` per line, from an organization variable through the input `set-values` (the value shows in the public run logs) or from an organization secret through the workflow secret `secret-values` (masked, never on a command line). The gateway passes its ACME contact address as a secret:
+
+```yaml
+    secrets:
+      secret-values: ${{ format('tls.issuer.acme.email={0}', secrets.ACME_EMAIL) }}
+```
+
+With `format()` the key stays in the caller even when the secret is missing, so the test job can name it and the deploy can stop on it; an organization secret holding the whole line would only give "No secret-values." when it is missing.
+
+- The step "Deploy-time values (prod)" (in the test and the deploy job, right after "Host-dependent values (prod)"; `set-values` and `secret-values` reach only these two steps, through their own `env`) handles both. A `set-values` line becomes `--set-string KEY=VALUE`. A `secret-values` value is masked for the rest of the job (`::add-mask::`, since GitHub masks only the whole secret; `%`, CR and LF are escaped first as `%25`, `%0D`, `%0A`, as `@actions/core` does, so the runner registers the value as it is), written without a final newline to an owner-only file (`0600`, in `$RUNNER_TEMP/secret-values/`) and passed as `--set-file KEY=PATH`: Helm keeps the file content exactly (a final newline would become part of the value), so the shell never parses the value and Helm never splits it at a comma. The step prints the key only; a refused secret line is named by its number.
+- What a value is, for both inputs: lines are split at line breaks (a value is one line) and trimmed at both ends, on purpose, so the CR of a secret saved with CRLF line ends or a space left over from pasting never becomes part of the value; the value is everything after the first `=` (so it may hold `=`) up to the trimmed end. A value therefore cannot end in a space or tab; in `secret-values` a space right after `=` is kept (`set-values` refuses spaces anyway).
+- The order for the chart checks with the prod values and for the deploy: the host values, then `set-values`, then `secret-values`, then the pipeline's own values (`image.repository`, `image.tag`, `image.digest`, `podAnnotations.checksum/app-env`). Helm applies every `--set-file` after every `--set-string`, whatever the order on the command line, so each key may be listed once across `host-values`, `set-values` and `secret-values`, and never together with a key inside it (`env` and `env.AUTH_ISSUER`): such a line is refused. Since none of them may set `image`, `podAnnotations` or a key inside them, the pipeline's own values always win.
+- The key rules of `host-values` apply: a key is a value path; `image`, `podAnnotations` and every key inside them are refused. A `set-values` value may hold only letters, digits and `. _ ~ : / ? # @ % = + -` (no comma, space, quote, `$` or brace).
+- An empty value (the variable or secret is missing or not visible to the repository) stops the deploy; the test job warns and leaves the line out, so Dependabot and fork pull requests (no organization variables or secrets) still pass.
+- Organization variables are not masked: a `set-values` value shows in the run logs of a public repository, in the environment of those two steps and in the caller's inputs. A value that must stay out of the public logs goes in `secret-values`.
+- `secret-values` keeps a value out of the public logs only. Helm still stores it: in the release history (the release Secrets `sh.helm.release.v1.<service>.v<N>` in the namespace, shown by `helm get values`) and in the rendered objects (the gateway's Issuer carries the address in `spec.acme.email`), readable by everyone who may read Secrets or those objects in the namespace. Credentials (passwords, tokens, keys) therefore stay in `<SERVICE>_ENV` (the Secret `<service>-env`), which Helm never sees.
+- The two copies of the step must stay equal; the `lint` workflow compares them.
 
 ### Third-party charts and CRDs before the chart (`prerequisite-manifests`, `prerequisite-charts`)
 
@@ -86,7 +106,7 @@ A repository whose chart needs other parts in the cluster (the gateway: the Gate
   - `podAnnotations: {}` in `values.yaml`, rendered into the Pod template of the Deployment (`spec.template.metadata.annotations`, via `with .Values.podAnnotations` and `toYaml . | nindent 8`)
   - `envFrom` with the `secretRef` `<service>-env` and `optional: true` (the Secret exists only when the organization secret is set)
   - a `helm test` hook in `templates/tests/` that calls the service's health endpoint; it must not mount `<service>-env` or print its environment or configuration, because `helm test --logs` writes to the public deploy log
-- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME`, `AZURE_CLIENT_ID` and, for a repository that passes `host-values`, `PUBLIC_HOST`; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
+- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME`, `AZURE_CLIENT_ID` and, for a repository that passes `host-values`, `PUBLIC_HOST`, and the variables its `set-values` lines read; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them), the secrets its `secret-values` lines read (the gateway: `ACME_EMAIL`) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
 
 ### A chart without an image (`build-image: false`)
 
@@ -112,7 +132,7 @@ A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
 
-GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `public-host`, `host-values`, `prerequisite-manifests` and `prerequisite-charts`.
+GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secret `secret-values`.
 
 ### Tool versions
 

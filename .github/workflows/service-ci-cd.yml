@@ -30,6 +30,17 @@
 # checks every line with the stand-in host public-host.invalid); image, podAnnotations and every
 # key inside them are refused, and the chart's schema still refuses a key it does not have.
 #
+# Input set-values and secret secret-values. More prod chart values as KEY=VALUE lines that must
+# not be literals in the repository: set-values from organization variables (shown in the public
+# logs), secret-values from organization secrets (for example
+# tls.issuer.acme.email=<secrets.ACME_EMAIL>; every value is masked, written to an owner-only file
+# in RUNNER_TEMP and passed as --set-file KEY=PATH, never on a command line or in the log; Helm
+# still keeps it in the release history and the rendered objects, so credentials stay in
+# app-env). They follow the host values; image, podAnnotations and every key inside them are
+# refused, and a key may be set only once across host-values, set-values and secret-values, never
+# together with a key inside it (Helm applies --set-file after every --set-string); an empty value
+# (a variable or secret that is not set) stops the deploy (the test job warns and drops the line).
+#
 # Inputs prerequisite-manifests and prerequisite-charts. Third-party parts the repository's chart
 # needs in the cluster, installed before it on every deploy (the gateway: Gateway API CRDs,
 # cert-manager and Traefik):
@@ -46,6 +57,7 @@
 # first, since Helm never upgrades it; then helm upgrade --install --skip-crds,
 # --create-namespace, --rollback-on-failure, --wait), all before the application Secret and the
 # repository's own chart. A rollback after a failed smoke test restores the own release only.
+# All three inputs are empty by default, and then nothing changes.
 #
 # test, build and deploy end up in the check names: rename a job only together with the ruleset.
 # Actions are pinned to full commit SHAs because a tag can be moved; the tool versions under "env"
@@ -141,6 +153,11 @@ on:
         type: string
         required: false
         default: ""
+      set-values:
+        description: More prod chart values, one KEY=VALUE per line (for organization variables that must not be literals in the repository), each passed as --set-string after the host-values to the prod chart checks and the deploy; an empty value stops the deploy; empty and comment lines are skipped
+        type: string
+        required: false
+        default: ""
       prerequisite-manifests:
         description: Cluster-wide manifests without a chart (CRD bundles), one "URL sha256:DIGEST" per line; checked against the digest and validated by the test job, applied server-side before the prerequisite charts by the deploy
         type: string
@@ -167,6 +184,12 @@ on:
       app-env:
         description: Optional secret application settings as KEY=value lines; the deploy turns them into the Secret <service>-env
         required: false
+      secret-values:
+        # Not required either: Dependabot and fork pull requests get no organization secrets. A
+        # caller that builds the lines with format() keeps the key, so the test job can name it and
+        # the deploy can refuse an empty value.
+        description: More prod chart values from organization secrets, one KEY=VALUE per line (the key rules of set-values); each value goes to an owner-only file and is passed as --set-file KEY=PATH to the prod chart checks and the deploy; an empty value stops the deploy; empty and comment lines are skipped
+        required: false
     outputs:
       image-digest:
         description: Digest of the image this run pushed (empty when nothing was pushed)
@@ -192,6 +215,9 @@ env:
   PUBLIC_HOST: ${{ inputs.public-host }}
   HOST_VALUES: ${{ inputs.host-values }}
   # Read only by the two steps "Prerequisites (fetch and verify)", never interpolated into a script.
+  # set-values and secret-values are no workflow variables: they reach only the two steps
+  # "Deploy-time values (prod)" through the step env, so a contact address is not listed in the
+  # environment of every step of the public log.
   PREREQUISITE_MANIFESTS: ${{ inputs.prerequisite-manifests }}
   PREREQUISITE_CHARTS: ${{ inputs.prerequisite-charts }}
   # Tool versions, the same ones we use locally. Dependabot cannot see them: bump by hand monthly,
@@ -319,6 +345,113 @@ jobs:
             [[ "$value" != *[{}]* ]] || die "the host-values template of $key has a brace outside {host}"
             printf '%s\0' --set-string "$key=$value" >> "$out"
             echo "$key=$value"
+          done
+
+      - name: Deploy-time values (prod)
+        # Same script as the step of this name in the deploy job (keep both equal; the lint workflow
+        # compares them); here an empty value only drops the line.
+        env:
+          REQUIRE_VALUES: "false"
+          SET_VALUES: ${{ inputs.set-values }}
+          SECRET_VALUES: ${{ secrets.secret-values }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          # Every file this step writes is owner-only; secret values go to files, never to a command line.
+          umask 077
+          # Appended to the file of "Host-dependent values (prod)": readers of host-args pass the host
+          # values first, then set-values and secret-values, and the pipeline's own values last.
+          out="$RUNNER_TEMP/host-args"
+          touch "$out"
+          # Each key once, never together with a key inside it (parent and child): Helm would merge or
+          # replace them in its own order (every --set-file after every --set-string), not in ours.
+          taken=()
+          claim() { # key, input name
+            local other
+            for other in "${taken[@]}"; do
+              if [[ "$other" == "$1" || "$other" == "$1".* || "$1" == "$other".* ]]; then
+                die "$2 sets $1, but $other is set already (host-values, set-values or secret-values): list each key once, never together with a key inside it"
+              fi
+            done
+            taken+=("$1")
+          }
+          # The keys of host-values: the file holds pairs of --set-string and KEY=VALUE.
+          mapfile -d '' -t earlier < "$out"
+          for (( i = 1; i < ${#earlier[@]}; i += 2 )); do claim "${earlier[i]%%=*}" host-values; done
+          # Fills "lines" with the lines of $1, trimmed, without empty and comment lines.
+          read_lines() {
+            local raw line
+            lines=()
+            while IFS= read -r raw || [[ -n "$raw" ]]; do
+              line="${raw#"${raw%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              if [[ -z "$line" || "$line" == '#'* ]]; then continue; fi
+              lines+=("$line")
+            done <<< "$1"
+          }
+          key_re='^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$'
+          value_re='^[A-Za-z0-9._~:/?#@%=+-]+$'
+          refuse_reserved() { # key, input name
+            case $1 in
+              image | image.* | podAnnotations | podAnnotations.*)
+                die "$2 may not set $1: the pipeline sets the image values and Pod annotations itself" ;;
+            esac
+          }
+          read_lines "$SET_VALUES"
+          if (( ${#lines[@]} == 0 )); then echo "No set-values."; fi
+          for line in "${lines[@]}"; do
+            [[ "$line" == *=* ]] || die "set-values line without '=': $line"
+            key=${line%%=*}
+            value=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "set-values key is not a chart value path: $key"
+            refuse_reserved "$key" set-values
+            claim "$key" set-values
+            if [[ -z "$value" ]]; then
+              [[ "$REQUIRE_VALUES" != true ]] \
+                || die "the set-values line of $key has an empty value: set the organization variable it reads and make it visible to this repository"
+              # Dependabot and fork pull requests get no organization variables.
+              echo "::warning::the set-values line of $key has an empty value: the prod chart checks run without it"
+              continue
+            fi
+            # The characters of a host-values template without braces: --set-string never splits the
+            # value and the shell never reads it (no comma, space, quote or $).
+            [[ "$value" =~ $value_re ]] \
+              || die "the set-values value of $key may hold only letters, digits and . _ ~ : / ? # @ % = + -"
+            printf '%s\0' --set-string "$key=$value" >> "$out"
+            echo "$key is set"
+          done
+          read_lines "$SECRET_VALUES"
+          if (( ${#lines[@]} == 0 )); then echo "No secret-values."; fi
+          dir="$RUNNER_TEMP/secret-values"
+          n=0
+          for line in "${lines[@]}"; do
+            n=$((n + 1))
+            # A secret line is never printed: only its number and, once checked, its key.
+            [[ "$line" == *=* ]] || die "line $n of secret-values has no '=' (KEY=VALUE)"
+            key=${line%%=*}
+            value=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "the key of line $n of secret-values is not a chart value path"
+            refuse_reserved "$key" secret-values
+            claim "$key" secret-values
+            if [[ -z "$value" ]]; then
+              [[ "$REQUIRE_VALUES" != true ]] \
+                || die "the secret-values line of $key has an empty value: set the organization secret it reads and make it visible to this repository"
+              # Dependabot and fork pull requests get no organization secrets.
+              echo "::warning::the secret-values line of $key has an empty value: the prod chart checks run without it"
+              continue
+            fi
+            # GitHub masks the whole secret only, not a value inside it. The runner reads %25, %0D and
+            # %0A in a command as %, CR and LF, so those are escaped first (as @actions/core does). The
+            # file holds the value without a final newline (--set-file keeps the content exactly), so
+            # the shell never parses it and Helm never splits it.
+            mask=${value//%/%25}
+            mask=${mask//$'\r'/%0D}
+            echo "::add-mask::${mask//$'\n'/%0A}"
+            mkdir -p "$dir"
+            file="$dir/$n"
+            [[ "$file" =~ ^[A-Za-z0-9._/-]+$ ]] || die "RUNNER_TEMP holds a character that --set-file would split: $RUNNER_TEMP"
+            printf '%s' "$value" > "$file"
+            printf '%s\0' --set-file "$key=$file" >> "$out"
+            echo "$key is set (from a secret, passed as a file)"
           done
 
       - name: Prerequisites (fetch and verify)
@@ -662,6 +795,114 @@ jobs:
             echo "$key=$value"
           done
 
+      - name: Deploy-time values (prod)
+        # Same script as the step of this name in the test job (keep both equal; the lint workflow
+        # compares them); here an empty value stops the deploy, so prod never starts with a setting
+        # that silently fell away.
+        env:
+          REQUIRE_VALUES: "true"
+          SET_VALUES: ${{ inputs.set-values }}
+          SECRET_VALUES: ${{ secrets.secret-values }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          # Every file this step writes is owner-only; secret values go to files, never to a command line.
+          umask 077
+          # Appended to the file of "Host-dependent values (prod)": readers of host-args pass the host
+          # values first, then set-values and secret-values, and the pipeline's own values last.
+          out="$RUNNER_TEMP/host-args"
+          touch "$out"
+          # Each key once, never together with a key inside it (parent and child): Helm would merge or
+          # replace them in its own order (every --set-file after every --set-string), not in ours.
+          taken=()
+          claim() { # key, input name
+            local other
+            for other in "${taken[@]}"; do
+              if [[ "$other" == "$1" || "$other" == "$1".* || "$1" == "$other".* ]]; then
+                die "$2 sets $1, but $other is set already (host-values, set-values or secret-values): list each key once, never together with a key inside it"
+              fi
+            done
+            taken+=("$1")
+          }
+          # The keys of host-values: the file holds pairs of --set-string and KEY=VALUE.
+          mapfile -d '' -t earlier < "$out"
+          for (( i = 1; i < ${#earlier[@]}; i += 2 )); do claim "${earlier[i]%%=*}" host-values; done
+          # Fills "lines" with the lines of $1, trimmed, without empty and comment lines.
+          read_lines() {
+            local raw line
+            lines=()
+            while IFS= read -r raw || [[ -n "$raw" ]]; do
+              line="${raw#"${raw%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              if [[ -z "$line" || "$line" == '#'* ]]; then continue; fi
+              lines+=("$line")
+            done <<< "$1"
+          }
+          key_re='^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$'
+          value_re='^[A-Za-z0-9._~:/?#@%=+-]+$'
+          refuse_reserved() { # key, input name
+            case $1 in
+              image | image.* | podAnnotations | podAnnotations.*)
+                die "$2 may not set $1: the pipeline sets the image values and Pod annotations itself" ;;
+            esac
+          }
+          read_lines "$SET_VALUES"
+          if (( ${#lines[@]} == 0 )); then echo "No set-values."; fi
+          for line in "${lines[@]}"; do
+            [[ "$line" == *=* ]] || die "set-values line without '=': $line"
+            key=${line%%=*}
+            value=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "set-values key is not a chart value path: $key"
+            refuse_reserved "$key" set-values
+            claim "$key" set-values
+            if [[ -z "$value" ]]; then
+              [[ "$REQUIRE_VALUES" != true ]] \
+                || die "the set-values line of $key has an empty value: set the organization variable it reads and make it visible to this repository"
+              # Dependabot and fork pull requests get no organization variables.
+              echo "::warning::the set-values line of $key has an empty value: the prod chart checks run without it"
+              continue
+            fi
+            # The characters of a host-values template without braces: --set-string never splits the
+            # value and the shell never reads it (no comma, space, quote or $).
+            [[ "$value" =~ $value_re ]] \
+              || die "the set-values value of $key may hold only letters, digits and . _ ~ : / ? # @ % = + -"
+            printf '%s\0' --set-string "$key=$value" >> "$out"
+            echo "$key is set"
+          done
+          read_lines "$SECRET_VALUES"
+          if (( ${#lines[@]} == 0 )); then echo "No secret-values."; fi
+          dir="$RUNNER_TEMP/secret-values"
+          n=0
+          for line in "${lines[@]}"; do
+            n=$((n + 1))
+            # A secret line is never printed: only its number and, once checked, its key.
+            [[ "$line" == *=* ]] || die "line $n of secret-values has no '=' (KEY=VALUE)"
+            key=${line%%=*}
+            value=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "the key of line $n of secret-values is not a chart value path"
+            refuse_reserved "$key" secret-values
+            claim "$key" secret-values
+            if [[ -z "$value" ]]; then
+              [[ "$REQUIRE_VALUES" != true ]] \
+                || die "the secret-values line of $key has an empty value: set the organization secret it reads and make it visible to this repository"
+              # Dependabot and fork pull requests get no organization secrets.
+              echo "::warning::the secret-values line of $key has an empty value: the prod chart checks run without it"
+              continue
+            fi
+            # GitHub masks the whole secret only, not a value inside it. The runner reads %25, %0D and
+            # %0A in a command as %, CR and LF, so those are escaped first (as @actions/core does). The
+            # file holds the value without a final newline (--set-file keeps the content exactly), so
+            # the shell never parses it and Helm never splits it.
+            mask=${value//%/%25}
+            mask=${mask//$'\r'/%0D}
+            echo "::add-mask::${mask//$'\n'/%0A}"
+            mkdir -p "$dir"
+            file="$dir/$n"
+            [[ "$file" =~ ^[A-Za-z0-9._/-]+$ ]] || die "RUNNER_TEMP holds a character that --set-file would split: $RUNNER_TEMP"
+            printf '%s' "$value" > "$file"
+            printf '%s\0' --set-file "$key=$file" >> "$out"
+            echo "$key is set (from a secret, passed as a file)"
+          done
+
       - name: A manual run deploys only a commit of main
         # The image lookup below proves that an image exists; this proves that it and the chart
         # come from a commit on main, not from an unmerged branch or a fork.
@@ -947,11 +1188,17 @@ jobs:
             exit 0
           fi
           # GitHub masks the secret as a whole, not each value in it, and "helm test --logs" or an
-          # error message could print a single value.
+          # error message could print a single value. The runner reads %25, %0D and %0A in a command
+          # as %, CR and LF: escape them first (as @actions/core does), so a value with % or CR is
+          # masked as it is.
           while IFS= read -r line; do
             [[ "$line" == *=* && "$line" != '#'* ]] || continue
             value=${line#*=}
-            if [[ -n "$value" ]]; then echo "::add-mask::$value"; fi
+            if [[ -n "$value" ]]; then
+              mask=${value//%/%25}
+              mask=${mask//$'\r'/%0D}
+              echo "::add-mask::${mask//$'\n'/%0A}"
+            fi
           done <<< "$APP_ENV"
           umask 077
           env_file="$RUNNER_TEMP/$SERVICE.env"
@@ -973,8 +1220,10 @@ jobs:
           APP_ENV_CHECKSUM: ${{ steps.app-env.outputs.checksum }}
         run: |
           extra=()
-          # The values of the step "Host-dependent values (prod)" first (empty when the repository
-          # lists none), so the pipeline's own values below always win.
+          # The values of "Host-dependent values (prod)" first, then those of "Deploy-time values
+          # (prod)" (both empty when the repository lists none; secret-values as --set-file with a
+          # file in RUNNER_TEMP), so the pipeline's own values below always win (none of them may set
+          # image.* or podAnnotations.*).
           if [[ -s "$RUNNER_TEMP/host-args" ]]; then
             mapfile -d '' -t host_args < "$RUNNER_TEMP/host-args"
             extra=("${host_args[@]}")
