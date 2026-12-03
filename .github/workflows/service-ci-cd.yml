@@ -41,6 +41,11 @@
 # together with a key inside it (Helm applies --set-file after every --set-string); an empty value
 # (a variable or secret that is not set) stops the deploy (the test job warns and drops the line).
 #
+# Step "Prod values hold no local address" (test job). Renders .Values exactly as the deploy
+# passes them and fails on a string value holding a loopback or unspecified address (localhost and
+# its aliases, a .localhost host, 127.x, 0.0.0.0, 0 as a URL host, ::1, [::]), unless its key path
+# is listed with a reason in <chart-path>/prod-local-allow.txt (a pod-local sidecar or probe).
+#
 # Inputs prerequisite-manifests and prerequisite-charts. Third-party parts the repository's chart
 # needs in the cluster, installed before it on every deploy (the gateway: Gateway API CRDs,
 # cert-manager and Traefik):
@@ -598,6 +603,105 @@ jobs:
               | docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary -ignore-missing-schemas -
             echo "::endgroup::"
           done
+
+      - name: Prod values hold no local address
+        # Reads the values exactly as the deploy passes them (the chart's values.yaml, the prod values
+        # file, then host-values, set-values and secret-values, then the image values): a copy of the
+        # chart in RUNNER_TEMP gets one more template that prints .Values, and only that document is
+        # rendered. A string value with a loopback or unspecified address (localhost and its aliases, a
+        # .localhost host, 127.x in long and short forms, 0.0.0.0, 0 as a URL host, ::1, [::]) fails
+        # the job unless its key path is listed with a reason in <chart-path>/prod-local-allow.txt (a
+        # pod-local sidecar or probe). A value from secret-values is never printed.
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          # The rendered values may hold a secret value: owner-only files, removed when the step ends.
+          umask 077
+          dir="$RUNNER_TEMP/prod-values"
+          trap 'rm -rf "$dir"' EXIT
+          image_args=()
+          if [[ "$WITH_IMAGE" == true ]]; then
+            image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
+          fi
+          host_args=()
+          if [[ -s "$RUNNER_TEMP/host-args" ]]; then mapfile -d '' -t host_args < "$RUNNER_TEMP/host-args"; fi
+          # Keys whose value comes from a secret (pairs of --set-file and KEY=PATH in the file).
+          secret_keys=()
+          for (( i = 0; i + 1 < ${#host_args[@]}; i += 2 )); do
+            if [[ "${host_args[i]}" == --set-file ]]; then secret_keys+=("${host_args[i + 1]%%=*}"); fi
+          done
+          # True when the value at path $1 came from secret-values: the key, a key inside it, or for a
+          # global the copy Helm puts into every subchart (<subchart>.global.<rest>).
+          from_secret() {
+            local k
+            for k in "${secret_keys[@]}"; do
+              if [[ "$1" == "$k" || "$1" == "$k".* || "$1" == "$k"\[* ]]; then return 0; fi
+              if [[ "$k" == global.* ]] && [[ "$1" == *."$k" || "$1" == *."$k".* || "$1" == *."$k"\[* ]]; then return 0; fi
+            done
+            return 1
+          }
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          cp -R "$CHART/." "$dir/chart"
+          dump=templates/zz-ci-prod-values.yaml
+          [[ ! -e "$dir/chart/$dump" ]] || die "the chart has its own $dump: rename it, this check adds a template of that name"
+          printf '%s\n' '{{ toJson .Values }}' > "$dir/chart/$dump"
+          helm template "$SERVICE" "$dir/chart" -n "$NAMESPACE" -f "$VALUES_FILE" "${host_args[@]}" "${image_args[@]}" \
+            --show-only "$dump" > "$dir/rendered"
+          grep '^{' "$dir/rendered" > "$dir/values.json" || die "the prod values could not be rendered as JSON"
+          [[ "$(wc -l < "$dir/values.json")" -eq 1 ]] || die "the rendered values are not one JSON document"
+          # Every string value with a local address: its key path (a.b[0].c) and the lines of the value
+          # that hold one. An address counts only as a whole token; a range (127.0.0.0/8, 0.0.0.0/0,
+          # ::1/128) does not.
+          jq -r '
+            def local_patterns: [
+              "(?<![a-z0-9-])(localhost|localhost\\.localdomain|ip6-localhost|ip6-loopback)(?![a-z0-9-]|\\.[a-z0-9])",
+              "(?<![0-9a-z._-])127(\\.[0-9]{1,3}){1,3}(?![0-9a-z_-]|\\.[0-9a-z]|/[0-9])",
+              "(?<![0-9a-z._-])0\\.0\\.0\\.0(?![0-9a-z_-]|\\.[0-9a-z]|/[0-9])",
+              "://([^/?#@\\s]*@)?0(?=[:/?#]|$)",
+              "(?<![0-9a-z:])(::|(0{1,4}:){7}0{0,3})1(?![0-9a-z:]|/[0-9])",
+              "\\[::\\]"
+            ];
+            def is_local: . as $s | any(local_patterns[]; . as $re | $s | test($re; "i"));
+            paths(type == "string") as $p
+            | getpath($p) as $v
+            | select($v | is_local)
+            | [($p | map(if type == "number" then "[\(.)]" else ".\(.)" end) | join("") | ltrimstr(".")),
+               ($v | split("\n") | map(select(is_local)) | join(" | "))]
+            | @tsv' "$dir/values.json" > "$dir/found.tsv"
+          checked=$(jq '[paths(type == "string")] | length' "$dir/values.json")
+          # The allow list: one "KEY.PATH REASON" per line; empty and comment lines are skipped.
+          allow_file="$CHART/prod-local-allow.txt"
+          declare -A allowed=()
+          if [[ -f "$allow_file" ]]; then
+            while IFS= read -r raw || [[ -n "$raw" ]]; do
+              line="${raw#"${raw%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              if [[ -z "$line" || "$line" == '#'* ]]; then continue; fi
+              path=${line%%[[:space:]]*}
+              reason=${line#"$path"}
+              [[ -n "${reason//[[:space:]]/}" ]] || die "$allow_file: the line of $path gives no reason (KEY.PATH REASON)"
+              allowed["$path"]=0
+            done < "$allow_file"
+          fi
+          bad=0
+          while IFS=$'\t' read -r path value; do
+            shown=$value
+            if from_secret "$path"; then shown="(from secret-values, not shown)"; fi
+            if [[ -n "${allowed[$path]+listed}" ]]; then
+              allowed["$path"]=1
+              echo "Allowed by $allow_file: $path"
+            else
+              echo "::error::$path=$shown: a local address in the prod values; set the real address (values-prod.yaml or host-values), or list $path with a reason in $allow_file when it is pod-local (a sidecar or probe)"
+              bad=$((bad + 1))
+            fi
+          done < "$dir/found.tsv"
+          for path in "${!allowed[@]}"; do
+            if [[ "${allowed[$path]}" == 0 ]]; then
+              echo "::warning::$allow_file lists $path, but its prod value holds no local address: remove the line"
+            fi
+          done
+          (( bad == 0 )) || die "$bad prod values hold a local address"
+          echo "No unlisted local address in the $checked string values of the prod values."
 
       - name: Chart has a smoke test (helm test hook)
         # Without a test hook, "helm test" after the deploy passes and has checked nothing.
