@@ -20,6 +20,16 @@
 #     login, Helm, the smoke test and the rollback
 # dockerhub-username, dockerhub-token, image-name and node-version are then not needed.
 #
+# Inputs public-host and host-values. Chart values that depend on the public address (token
+# issuer, return and checkout URLs) stay out of values-prod.yaml: the caller passes the
+# organization variable PUBLIC_HOST and lists its own keys as KEY=TEMPLATE lines, for example
+#   host-values: |
+#     env.AUTH_ISSUER=https://{host}/realms/chance
+# Each line becomes --set-string KEY=VALUE ({host} replaced) for the prod chart checks and the
+# deploy. The deploy stops when host-values is set and PUBLIC_HOST is missing (the test job then
+# checks every line with the stand-in host public-host.invalid); image, podAnnotations and every
+# key inside them are refused, and the chart's schema still refuses a key it does not have.
+#
 # test, build and deploy end up in the check names: rename a job only together with the ruleset.
 # Actions are pinned to full commit SHAs because a tag can be moved; the tool versions under "env"
 # are bumped by hand. A called workflow can only narrow the token permissions of its caller.
@@ -101,6 +111,19 @@ on:
         type: string
         required: false
         default: rso-cluster
+      public-host:
+        # An organization variable, passed in like DOCKERHUB_USERNAME. The deploy job requires it
+        # when host-values is set; the test job uses it for the prod chart checks when it is there
+        # (Dependabot and fork pull requests get no organization variables and still pass).
+        description: Public host name of the gateway, without scheme, port or path (for example chance.example.org); pass vars.PUBLIC_HOST
+        type: string
+        required: false
+        default: ""
+      host-values:
+        description: Chart values that depend on the public host, one KEY=TEMPLATE per line ({host} becomes public-host), each passed as --set-string to the prod chart checks and the deploy; empty and comment lines are skipped
+        type: string
+        required: false
+        default: ""
     secrets:
       dockerhub-token:
         # Not required: Dependabot and fork pull requests get no organization secrets and their
@@ -138,6 +161,9 @@ env:
   DEV_VALUES_FILE: ${{ inputs.dev-values-file }}
   NAMESPACE: ${{ inputs.namespace }}
   WITH_IMAGE: ${{ inputs.build-image }} # "true" or "false" as a string, for the shell steps
+  # Read only by the "Host-dependent values" steps, never interpolated into a script.
+  PUBLIC_HOST: ${{ inputs.public-host }}
+  HOST_VALUES: ${{ inputs.host-values }}
   # Tool versions, the same ones we use locally. Dependabot cannot see them: bump by hand monthly,
   # kubectl also on a cluster upgrade, Helm stays on 4.x (ADR-047). Image digests: README, "Tool versions".
   HELM_VERSION: v4.3.1 # setup-helm falls back to Helm 3 on "latest", so the version is explicit
@@ -213,16 +239,75 @@ jobs:
           echo "$version"
           [[ "$version" == v4.* ]] || { echo "::error::expected Helm 4 ($HELM_VERSION), got $version"; exit 1; }
 
+      - name: Host-dependent values (prod)
+        # Same script as the step of this name in the deploy job (keep both equal); here a missing
+        # public-host only switches to a stand-in host.
+        env:
+          REQUIRE_HOST: "false"
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          out="$RUNNER_TEMP/host-args"
+          : > "$out"
+          lines=()
+          while IFS= read -r raw || [[ -n "$raw" ]]; do
+            line="${raw#"${raw%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" || "$line" == '#'* ]]; then continue; fi
+            lines+=("$line")
+          done <<< "$HOST_VALUES"
+          if (( ${#lines[@]} == 0 )); then
+            echo "No host-values: nothing depends on the public host."
+            exit 0
+          fi
+          host=$PUBLIC_HOST
+          if [[ -z "$host" ]]; then
+            [[ "$REQUIRE_HOST" != true ]] \
+              || die "host-values is set but public-host is empty: set the organization variable PUBLIC_HOST and pass it in"
+            # Dependabot and fork pull requests get no organization variables: check the lines with a stand-in.
+            host=public-host.invalid
+            echo "::warning::public-host is empty: the prod chart checks use the stand-in host $host"
+          fi
+          label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+          host_re="^${label}(\\.${label})+$"
+          [[ "$host" =~ $host_re ]] \
+            || die "public-host must be a lowercase host name with at least one dot, without scheme, port or path"
+          key_re='^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$'
+          template_re='^[A-Za-z0-9._~:/?#@%=+{}-]+$'
+          for line in "${lines[@]}"; do
+            [[ "$line" == *=* ]] || die "host-values line without '=': $line"
+            key=${line%%=*}
+            template=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "host-values key is not a chart value path: $key"
+            case $key in
+              image | image.* | podAnnotations | podAnnotations.*)
+                die "host-values may not set $key: the pipeline sets the image values and Pod annotations itself" ;;
+            esac
+            [[ "$template" =~ $template_re ]] \
+              || die "the host-values template of $key may hold only letters, digits, {host} and . _ ~ : / ? # @ % = + -"
+            [[ "$template" == *'{host}'* ]] || die "the host-values template of $key has no {host}"
+            value=${template//\{host\}/$host}
+            [[ "$value" != *[{}]* ]] || die "the host-values template of $key has a brace outside {host}"
+            printf '%s\0' --set-string "$key=$value" >> "$out"
+            echo "$key=$value"
+          done
+
       - name: Chart lint and schema check (dev and prod values)
         run: |
           image_args=()
           if [[ "$WITH_IMAGE" == true ]]; then
             image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
           fi
+          host_args=()
+          if [[ -s "$RUNNER_TEMP/host-args" ]]; then mapfile -d '' -t host_args < "$RUNNER_TEMP/host-args"; fi
           for values in "$DEV_VALUES_FILE" "$VALUES_FILE"; do
             echo "::group::$values"
-            helm lint "$CHART" -f "$values" "${image_args[@]}"
-            helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$values" "${image_args[@]}" \
+            # Host values only with the prod values (dev keeps its local addresses), and first, so the
+            # pipeline's own values after them always win.
+            args=()
+            if [[ "$values" == "$VALUES_FILE" ]]; then args=("${host_args[@]}"); fi
+            args+=("${image_args[@]}")
+            helm lint "$CHART" -f "$values" "${args[@]}"
+            helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$values" "${args[@]}" \
               | docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary -ignore-missing-schemas -
             echo "::endgroup::"
           done
@@ -235,7 +320,9 @@ jobs:
           if [[ "$WITH_IMAGE" == true ]]; then
             image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
           fi
-          helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" "${image_args[@]}" \
+          host_args=()
+          if [[ -s "$RUNNER_TEMP/host-args" ]]; then mapfile -d '' -t host_args < "$RUNNER_TEMP/host-args"; fi
+          helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" "${host_args[@]}" "${image_args[@]}" \
             | grep -Eq 'helm\.sh/hook"?:[[:space:]]*"?test' \
             || { echo "::error::no helm test hook in the chart (templates/tests/): the smoke test would check nothing"; exit 1; }
 
@@ -366,6 +453,59 @@ jobs:
           [[ "$AZURE_SUBSCRIPTION_ID" =~ $guid ]] \
             || die "azure-subscription-id is empty or not an ID: set the organization secret AZURE_SUBSCRIPTION_ID and pass it in"
 
+      - name: Host-dependent values (prod)
+        # Same script as the step of this name in the test job (keep both equal); here host-values
+        # without a public-host stops the deploy, so prod never starts with an empty issuer or a
+        # localhost address.
+        env:
+          REQUIRE_HOST: "true"
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          out="$RUNNER_TEMP/host-args"
+          : > "$out"
+          lines=()
+          while IFS= read -r raw || [[ -n "$raw" ]]; do
+            line="${raw#"${raw%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" || "$line" == '#'* ]]; then continue; fi
+            lines+=("$line")
+          done <<< "$HOST_VALUES"
+          if (( ${#lines[@]} == 0 )); then
+            echo "No host-values: nothing depends on the public host."
+            exit 0
+          fi
+          host=$PUBLIC_HOST
+          if [[ -z "$host" ]]; then
+            [[ "$REQUIRE_HOST" != true ]] \
+              || die "host-values is set but public-host is empty: set the organization variable PUBLIC_HOST and pass it in"
+            # Dependabot and fork pull requests get no organization variables: check the lines with a stand-in.
+            host=public-host.invalid
+            echo "::warning::public-host is empty: the prod chart checks use the stand-in host $host"
+          fi
+          label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+          host_re="^${label}(\\.${label})+$"
+          [[ "$host" =~ $host_re ]] \
+            || die "public-host must be a lowercase host name with at least one dot, without scheme, port or path"
+          key_re='^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$'
+          template_re='^[A-Za-z0-9._~:/?#@%=+{}-]+$'
+          for line in "${lines[@]}"; do
+            [[ "$line" == *=* ]] || die "host-values line without '=': $line"
+            key=${line%%=*}
+            template=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "host-values key is not a chart value path: $key"
+            case $key in
+              image | image.* | podAnnotations | podAnnotations.*)
+                die "host-values may not set $key: the pipeline sets the image values and Pod annotations itself" ;;
+            esac
+            [[ "$template" =~ $template_re ]] \
+              || die "the host-values template of $key may hold only letters, digits, {host} and . _ ~ : / ? # @ % = + -"
+            [[ "$template" == *'{host}'* ]] || die "the host-values template of $key has no {host}"
+            value=${template//\{host\}/$host}
+            [[ "$value" != *[{}]* ]] || die "the host-values template of $key has a brace outside {host}"
+            printf '%s\0' --set-string "$key=$value" >> "$out"
+            echo "$key=$value"
+          done
+
       - name: A manual run deploys only a commit of main
         # The image lookup below proves that an image exists; this proves that it and the chart
         # come from a commit on main, not from an unmerged branch or a fork.
@@ -494,6 +634,12 @@ jobs:
           APP_ENV_CHECKSUM: ${{ steps.app-env.outputs.checksum }}
         run: |
           extra=()
+          # The values of the step "Host-dependent values (prod)" first (empty when the repository
+          # lists none), so the pipeline's own values below always win.
+          if [[ -s "$RUNNER_TEMP/host-args" ]]; then
+            mapfile -d '' -t host_args < "$RUNNER_TEMP/host-args"
+            extra=("${host_args[@]}")
+          fi
           # Image values only for a service with an image; a chart without one gets none.
           if [[ "$WITH_IMAGE" == true ]]; then
             extra+=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$SHA" --set-string "image.digest=$DIGEST")
