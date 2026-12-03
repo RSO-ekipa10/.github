@@ -33,6 +33,22 @@ An organization secret named after the service (for example `MARKETS_ENV`, lines
 - The deploy writes a hash of the whole secret (never the values) into the Pod annotation `checksum/app-env`, so the Pods restart exactly when a setting changes.
 - A rollback (after a failed smoke test, or a manual run with an older `sha`) restores the image and the chart only. The Secret keeps its current settings: to undo a settings change, change the organization secret back and run the workflow by hand.
 
+### Settings that depend on the public address (`public-host`, `host-values`)
+
+Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own address and the return and checkout URLs depend on the gateway's public host, which is known only at deploy time. They stay empty in `values-prod.yaml` (a deploy without them stops at start instead of answering 401 or redirecting to localhost) and the pipeline fills them in from one organization variable, `PUBLIC_HOST` (a host name only: `chance.example.org`, no scheme, port or path). Each caller lists its own keys:
+
+```yaml
+    with:
+      public-host: ${{ vars.PUBLIC_HOST }}
+      host-values: |
+        env.AUTH_ISSUER=https://{host}/realms/chance
+```
+
+- Each `KEY=TEMPLATE` line becomes `--set-string KEY=<template with {host} replaced>` for the chart checks with the prod values and for the deploy; the dev values keep their local addresses. Empty lines and lines starting with `#` are skipped.
+- The step "Host-dependent values (prod)" checks every line first: the host must be a lowercase name with a dot (no scheme, port or path), a key a value path (`env.AUTH_ISSUER`; `image`, `podAnnotations` and every key inside them are refused, the pipeline sets those itself), and a template may hold only letters, digits, `{host}` and `. _ ~ : / ? # @ % = + -` (so `--set-string` never splits it and the shell never reads it; a URL with `&` cannot be listed). The host values come before the pipeline's own values, so those always win.
+- The deploy stops with "set the organization variable PUBLIC_HOST" when a repository lists `host-values` and the variable is missing. The test job (Dependabot and fork pull requests get no organization variables) then checks every line with the stand-in host `public-host.invalid` and warns. The chart's `values.schema.json` still refuses a key the chart does not have.
+- The two copies of the step (test and deploy job) must stay equal: the `lint` workflow of this repository fails when they differ. It compares the whole step (script, `if:`, name, `env`) except the one `env` key that differs on purpose (`REQUIRE_HOST`) and without YAML comments.
+
 ### What a service repository needs
 
 - `package.json` with the scripts `lint`, `typecheck` and `test` (the test runner runs once and accepts `--coverage`, for example `vitest run`) and a committed `package-lock.json`
@@ -43,7 +59,7 @@ An organization secret named after the service (for example `MARKETS_ENV`, lines
   - `podAnnotations: {}` in `values.yaml`, rendered into the Pod template of the Deployment (`spec.template.metadata.annotations`, via `with .Values.podAnnotations` and `toYaml . | nindent 8`)
   - `envFrom` with the `secretRef` `<service>-env` and `optional: true` (the Secret exists only when the organization secret is set)
   - a `helm test` hook in `templates/tests/` that calls the service's health endpoint; it must not mount `<service>-env` or print its environment or configuration, because `helm test --logs` writes to the public deploy log
-- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME` and `AZURE_CLIENT_ID`; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
+- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME`, `AZURE_CLIENT_ID` and, for a repository that passes `host-values`, `PUBLIC_HOST`; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
 
 ### A chart without an image (`build-image: false`)
 
@@ -69,7 +85,7 @@ A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
 
-GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one.
+GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `public-host` and `host-values`.
 
 ### Tool versions
 
