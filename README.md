@@ -45,14 +45,31 @@ An organization secret named after the service (for example `MARKETS_ENV`, lines
   - a `helm test` hook in `templates/tests/` that calls the service's health endpoint; it must not mount `<service>-env` or print its environment or configuration, because `helm test --logs` writes to the public deploy log
 - organization settings visible to the repository: the variables `DOCKERHUB_USERNAME` and `AZURE_CLIENT_ID`; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
 
+### A chart without an image (`build-image: false`)
+
+A repository that is only a Helm chart, such as the message broker (the official NATS chart plus a few templates), has no Node.js code and no image. It calls the same workflow with `build-image: false` (the default `true` is what every other service gets):
+
+| Step | `build-image: true` (default) | `build-image: false` |
+|---|---|---|
+| Node.js steps of `test` (setup, `npm ci`, lint, type check, tests with coverage, the `test-reports` artifact) | run | skipped |
+| Workflow lint, Helm 4 check, chart lint and schema check, `helm test` hook check | run, the chart gets `image.repository` and `image.tag` | run, the chart gets no image values |
+| Image build without a push (pull requests), Buildx | run | skipped |
+| Job `build` (image built once, pushed to Docker Hub, digest) | on push to `main` | skipped |
+| Image digest lookup of a manual run | runs | skipped |
+| Job `deploy` | after `build` succeeded | after `test` succeeded (there is no `build` to vouch for it); Helm gets no `image.*` values |
+
+Unchanged: the job ids (`pipeline / test` stays the required check), the events, the permissions (the caller grants `id-token: write` to the `pipeline` job), the concurrency groups, the stuck-release check, the Azure login, `helm upgrade --rollback-on-failure --wait`, `helm test` and the rollback after a failed smoke test. A manual run redeploys the chart of that commit of `main` (input `sha`). The caller passes no `dockerhub-username`, `dockerhub-token`, `image-name` or `node-version` (they are not used), and the repository needs no `package.json`, `package-lock.json` or `Dockerfile`. The chart rules above still apply (`helm/` with `values-dev.yaml` and `values-prod.yaml`, a `helm test` hook), except that no image values are passed, so the chart must not require them, and `podAnnotations` and `envFrom` are needed only when the caller passes `app-env`. The output `image-digest` is empty.
+
 ## Changing the pipeline
 
-A change goes through a pull request whose check `actionlint` passes and which the other team member reviews (`.github/CODEOWNERS`). For now this is a team convention: this repository has no branch ruleset, so nothing enforces it. Worth adding later: a ruleset on the default branch that requires a pull request, the check `actionlint` and a code-owner review, and a tag ruleset that keeps `v*` tags from being moved or deleted.
+A change goes through a pull request whose check `actionlint` passes. This repository has no branch ruleset, so nothing enforces it yet. Worth adding later: a ruleset on the default branch that requires a pull request and the check `actionlint`, and a tag ruleset that keeps `v*` tags from being moved or deleted.
 
 A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin the shared workflow to the commit SHA of a release tag, so a change reaches a service only when its Dependabot pull request (or a manual bump) is merged. Until then the services call `@main` and every merge here reaches them at their next run. Pinning to a tag:
 
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
+
+GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one.
 
 ### Tool versions
 

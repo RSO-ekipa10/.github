@@ -8,6 +8,18 @@
 #                           -> deploy  Helm upgrade in the prod namespace, helm test, rollback when it fails
 #   manual run         deploy only, with an image that main already built (redeploy or roll back by SHA)
 #
+# Input build-image (default true). A service without code and image of its own, such as the
+# broker (the official NATS chart plus a few templates), passes build-image: false:
+#   - skipped: the Node.js steps (setup, npm ci, lint, type check, tests, reports), the image
+#     build of pull requests, the build job (build, push to Docker Hub, digest) and the image
+#     lookup of a manual run
+#   - changed: chart checks and deploy pass no image.repository, image.tag or image.digest; the
+#     deploy needs the test job, as there is no build job to vouch for it; a manual run
+#     redeploys the chart of that commit
+#   - the same: job ids, events, permissions, concurrency, the stuck-release check, the Azure
+#     login, Helm, the smoke test and the rollback
+# dockerhub-username, dockerhub-token, image-name and node-version are then not needed.
+#
 # test, build and deploy end up in the check names: rename a job only together with the ruleset.
 # Actions are pinned to full commit SHAs because a tag can be moved; the tool versions under "env"
 # are bumped by hand. A called workflow can only narrow the token permissions of its caller.
@@ -59,6 +71,11 @@ on:
         default: prod
       deploy:
         description: Deploy on pushes to main and on manual runs (false = test and build only)
+        type: boolean
+        required: false
+        default: true
+      build-image:
+        description: true = a Node.js service with a Dockerfile (npm checks, image build and push, image values for the chart); false = a chart without an image of its own (no Node.js steps, no image build, push or digest, no image values)
         type: boolean
         required: false
         default: true
@@ -120,6 +137,7 @@ env:
   VALUES_FILE: ${{ inputs.values-file }}
   DEV_VALUES_FILE: ${{ inputs.dev-values-file }}
   NAMESPACE: ${{ inputs.namespace }}
+  WITH_IMAGE: ${{ inputs.build-image }} # "true" or "false" as a string, for the shell steps
   # Tool versions, the same ones we use locally. Dependabot cannot see them: bump by hand monthly,
   # kubectl also on a cluster upgrade, Helm stays on 4.x (ADR-047). Image digests: README, "Tool versions".
   HELM_VERSION: v4.3.1 # setup-helm falls back to Helm 3 on "latest", so the version is explicit
@@ -149,27 +167,33 @@ jobs:
       - name: Lint the workflows (actionlint with shellcheck)
         run: docker run --rm -v "$PWD":/repo -w /repo "$ACTIONLINT_IMAGE" -color
 
+      # Node.js steps, up to the reports: only for a service with code (build-image: true).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: inputs.build-image
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm # requires a committed package-lock.json
 
       - name: Install dependencies from the lock file
+        if: inputs.build-image
         run: npm ci
 
       - name: Lint
+        if: inputs.build-image
         run: npm run lint
 
       - name: Type check
+        if: inputs.build-image
         run: npm run typecheck
 
       - name: Unit tests with coverage
+        if: inputs.build-image
         # "test" must run the runner once (vitest run, not watch mode); it writes coverage/ and
         # optionally reports/junit.xml.
         run: npm test -- --coverage
 
       - name: Keep the test and coverage reports
-        if: always()
+        if: always() && inputs.build-image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-reports
@@ -191,7 +215,10 @@ jobs:
 
       - name: Chart lint and schema check (dev and prod values)
         run: |
-          image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
+          image_args=()
+          if [[ "$WITH_IMAGE" == true ]]; then
+            image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
+          fi
           for values in "$DEV_VALUES_FILE" "$VALUES_FILE"; do
             echo "::group::$values"
             helm lint "$CHART" -f "$values" "${image_args[@]}"
@@ -204,18 +231,21 @@ jobs:
         # Without a test hook, "helm test" after the deploy passes and has checked nothing.
         if: inputs.deploy
         run: |
-          helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" \
-            --set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA" \
+          image_args=()
+          if [[ "$WITH_IMAGE" == true ]]; then
+            image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
+          fi
+          helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" "${image_args[@]}" \
             | grep -Eq 'helm\.sh/hook"?:[[:space:]]*"?test' \
             || { echo "::error::no helm test hook in the chart (templates/tests/): the smoke test would check nothing"; exit 1; }
 
       - name: Set up Docker Buildx
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && inputs.build-image
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Image builds (not pushed)
         # Dockerfile errors show up before the merge; a pull request never pushes an image.
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && inputs.build-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -225,7 +255,8 @@ jobs:
   build:
     needs: test
     # Images come only from main, so every image on Docker Hub passed the tests of its commit.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Skipped for a service without an image (build-image: false).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.build-image
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -284,12 +315,14 @@ jobs:
           EOF
 
   deploy:
-    needs: build
-    # A push deploys only after its build succeeded. A manual run skips test and build on
-    # purpose; !cancelled() lets this job run after the skipped ones.
+    needs: [test, build]
+    # A push deploys only after a successful build, which needs a successful test itself. Without
+    # an image (build-image: false) there is no build job, so the test job is checked here. A
+    # manual run skips test and build on purpose; !cancelled() lets this job run after them.
     if: >-
       ${{ !cancelled() && inputs.deploy && github.ref == 'refs/heads/main' && (
-        (github.event_name == 'push' && needs.build.result == 'success')
+        (github.event_name == 'push' && needs.test.result == 'success'
+          && (needs.build.result == 'success' || !inputs.build-image))
         || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     # More than the Helm timeouts below together, so the job limit never kills a running
@@ -322,8 +355,10 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "sha must be a full commit SHA of 40 characters"
           [[ "$SERVICE" =~ $k8s_name ]] || die "service must be a lowercase name of letters, digits and dashes"
           [[ "$NAMESPACE" =~ $k8s_name ]] || die "namespace is not a valid Kubernetes name"
-          [[ "$IMAGE" =~ ^docker\.io/[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]] \
-            || die "invalid image name: is the organization variable DOCKERHUB_USERNAME visible to this repository?"
+          if [[ "$WITH_IMAGE" == true ]]; then
+            [[ "$IMAGE" =~ ^docker\.io/[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]] \
+              || die "invalid image name: is the organization variable DOCKERHUB_USERNAME visible to this repository?"
+          fi
           [[ "$AZURE_CLIENT_ID" =~ $guid ]] \
             || die "azure-client-id is empty or not an ID: set the organization variable AZURE_CLIENT_ID and pass it in"
           [[ "$AZURE_TENANT_ID" =~ $guid ]] \
@@ -352,6 +387,7 @@ jobs:
 
       - name: Image digest (from the build, or looked up for a manual run)
         id: image
+        if: inputs.build-image
         run: |
           digest=$BUILT_DIGEST
           if [[ -z "$digest" ]]; then
@@ -458,13 +494,14 @@ jobs:
           APP_ENV_CHECKSUM: ${{ steps.app-env.outputs.checksum }}
         run: |
           extra=()
+          # Image values only for a service with an image; a chart without one gets none.
+          if [[ "$WITH_IMAGE" == true ]]; then
+            extra+=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$SHA" --set-string "image.digest=$DIGEST")
+          fi
           if [[ -n "$APP_ENV_CHECKSUM" ]]; then
             extra+=(--set-string "podAnnotations.checksum/app-env=$APP_ENV_CHECKSUM")
           fi
           helm upgrade --install "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" \
-            --set-string "image.repository=$IMAGE" \
-            --set-string "image.tag=sha-$SHA" \
-            --set-string "image.digest=$DIGEST" \
             "${extra[@]}" \
             --rollback-on-failure --wait --timeout 5m --history-max 10
 
@@ -495,6 +532,8 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           [[ "$ROLLBACK_OUTCOME" != skipped ]] || ROLLBACK_OUTCOME="not needed"
+          image_row="\`$IMAGE@${DIGEST:-unknown}\`"
+          [[ "$WITH_IMAGE" == true ]] || image_row="none (a chart without an image)"
           revision=unknown
           if [[ -n "$DEPLOY_OUTCOME" && "$DEPLOY_OUTCOME" != skipped ]] && command -v helm > /dev/null; then
             revision=$(helm history "$SERVICE" -n "$NAMESPACE" --max 1 -o json 2> /dev/null \
@@ -506,7 +545,7 @@ jobs:
           | | |
           |---|---|
           | Commit | \`$SHA\` |
-          | Image | \`$IMAGE@${DIGEST:-unknown}\` |
+          | Image | $image_row |
           | Helm upgrade | ${DEPLOY_OUTCOME:-not run} |
           | Smoke test | ${SMOKE_OUTCOME:-not run} |
           | Rollback after a failed smoke test | ${ROLLBACK_OUTCOME:-not needed} |
