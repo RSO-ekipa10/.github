@@ -9,7 +9,7 @@ Shared files of the RSO-ekipa10 organization (project Chance).
 | `.github/workflows/lint.yml` | Lints this repository's workflows on pull requests and on `main` |
 | `workflow-templates/` | Starter workflow for a new service, offered under *Actions > New workflow* in the organization's repositories |
 | `PULL_REQUEST_TEMPLATE.md` | Default pull request checklist for repositories that have none of their own |
-| `.github/CODEOWNERS` | Pipeline changes are reviewed by the other team member |
+| `.github/dependabot.yml`, `.github/CODEOWNERS` | Weekly action updates; the team members who own the pipeline |
 
 ## The shared pipeline
 
