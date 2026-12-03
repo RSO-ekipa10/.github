@@ -49,6 +49,33 @@ Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own
 - The deploy stops with "set the organization variable PUBLIC_HOST" when a repository lists `host-values` and the variable is missing. The test job (Dependabot and fork pull requests get no organization variables) then checks every line with the stand-in host `public-host.invalid` and warns. The chart's `values.schema.json` still refuses a key the chart does not have.
 - The two copies of the step (test and deploy job) must stay equal: the `lint` workflow of this repository fails when they differ. It compares the whole step (script, `if:`, name, `env`) except the one `env` key that differs on purpose (`REQUIRE_HOST`) and without YAML comments.
 
+### Third-party charts and CRDs before the chart (`prerequisite-manifests`, `prerequisite-charts`)
+
+A repository whose chart needs other parts in the cluster (the gateway: the Gateway API CRDs, cert-manager and Traefik) lists them, and the pipeline installs them before the repository's own chart on every deploy:
+
+```yaml
+    with:
+      prerequisite-manifests: |
+        https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/standard-install.yaml sha256:<64 hex>
+      prerequisite-charts: |
+        # RELEASE NAMESPACE REPOSITORY CHART VERSION sha256:DIGEST VALUES-FILE
+        cert-manager cert-manager oci://quay.io/jetstack/charts cert-manager v1.21.3 sha256:<64 hex> helm/cert-manager-values.yaml
+        traefik gateway https://traefik.github.io/charts traefik 42.3.1 sha256:<64 hex> helm/traefik-values.yaml
+```
+
+- `prerequisite-manifests`: cluster-wide bundles without a chart (CRDs), one `URL sha256:DIGEST` per line, a plain `https://` URL. `prerequisite-charts`: one line per chart, fields separated by spaces: release, namespace, repository (an `https://` chart repository or an `oci://` registry path), chart, one exact version (no range), the sha256 of the chart archive, and a values file in the repository (or `-`). At most 4 of each.
+- The step "Prerequisites (fetch and verify)" runs in the test and the deploy job (the two copies must stay equal; the `lint` workflow compares them). It checks every field, downloads each file (`curl --proto =https`, `helm pull`) and stops when its sha256 is not the pinned one, so a moved release file or a republished chart version never reaches the cluster.
+- The test job then validates them with kubeconform (`-strict -ignore-missing-schemas`, like the chart itself; charts rendered with `--include-crds`). CRDs are only parsed: kubeconform's Kubernetes schemas have none for `CustomResourceDefinition`.
+- The deploy job, after the stuck-release check and before the application Secret:
+  1. reads the history of every prerequisite release first: one stuck in `pending-*` stops the deploy before anything changes, with the fix (`helm rollback` to its last good revision, or `helm uninstall` when it was never deployed), as for the repository's own release;
+  2. applies the manifests server-side (field manager `ci-cd`, `--force-conflicts`) and waits until their CRDs are Established;
+  3. installs the charts in the order listed. Helm installs the CRDs of a chart's `crds/` folder only when they are missing and never upgrades them, so the pipeline applies that folder itself (`helm show crds`, server-side, then the wait) and runs `helm upgrade --install --skip-crds --create-namespace --rollback-on-failure --wait --timeout 5m` (a third-party part may have a namespace of its own; the repository's own namespace is still created by hand). A chart upgrade therefore brings its new CRDs too.
+
+  The job's timeout grows from 25 to 55 minutes when prerequisites are listed.
+- One owning repository per prerequisite: a CRD bundle or a release that two repositories list is changed back and forth on every deploy of either (`--force-conflicts` takes the fields over, and each `helm upgrade` applies its own values). A part that several charts need is listed by one repository, and the others rely on it.
+- A rollback after a failed smoke test restores only the repository's own release; the prerequisites stay as installed. A manual run (`sha`) installs the prerequisites listed in the newest `ci-cd.yml` with the values files of the commit it deploys.
+- The deploy summary gets a "Prerequisites" row when there are any. Dependabot does not see the pins: the caller bumps the version and the digest together (the gateway's README, "Update a prerequisite", has the commands).
+
 ### What a service repository needs
 
 - `package.json` with the scripts `lint`, `typecheck` and `test` (the test runner runs once and accepts `--coverage`, for example `vitest run`) and a committed `package-lock.json`
@@ -85,7 +112,7 @@ A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
 
-GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `public-host` and `host-values`.
+GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `public-host`, `host-values`, `prerequisite-manifests` and `prerequisite-charts`.
 
 ### Tool versions
 

@@ -49,3 +49,16 @@ jobs:
           [[ -s "$RUNNER_TEMP/host-test.yaml" ]] || { echo "::error::the step is missing in the test job"; exit 1; }
           diff -u "$RUNNER_TEMP/host-test.yaml" "$RUNNER_TEMP/host-deploy.yaml" \
             || { echo "::error::the two copies of the step differ: change both"; exit 1; }
+
+      - name: The two copies of the step "Prerequisites (fetch and verify)" are equal
+        # The same rule for the other step service-ci-cd.yml runs in both jobs.
+        run: |
+          wf=.github/workflows/service-ci-cd.yml
+          for name in "Prerequisites (fetch and verify)"; do
+            step=".steps[] | select(.name == \"$name\") | del(.env.REQUIRE_VALUES) | ... comments = \"\""
+            yq ".jobs.test $step" "$wf" > "$RUNNER_TEMP/step-test.yaml"
+            yq ".jobs.deploy $step" "$wf" > "$RUNNER_TEMP/step-deploy.yaml"
+            [[ -s "$RUNNER_TEMP/step-test.yaml" ]] || { echo "::error::the step \"$name\" is missing in the test job"; exit 1; }
+            diff -u "$RUNNER_TEMP/step-test.yaml" "$RUNNER_TEMP/step-deploy.yaml" \
+              || { echo "::error::the two copies of the step \"$name\" differ: change both"; exit 1; }
+          done
