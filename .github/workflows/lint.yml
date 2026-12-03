@@ -50,11 +50,13 @@ jobs:
           diff -u "$RUNNER_TEMP/host-test.yaml" "$RUNNER_TEMP/host-deploy.yaml" \
             || { echo "::error::the two copies of the step differ: change both"; exit 1; }
 
-      - name: The two copies of the step "Prerequisites (fetch and verify)" are equal
-        # The same rule for the other step service-ci-cd.yml runs in both jobs.
+      - name: The two copies of the steps "Deploy-time values (prod)" and "Prerequisites (fetch and verify)" are equal
+        # The same rule for the two other steps service-ci-cd.yml runs in both jobs. The only env key
+        # that differs on purpose is REQUIRE_VALUES, so a change to SET_VALUES or SECRET_VALUES in
+        # one copy fails.
         run: |
           wf=.github/workflows/service-ci-cd.yml
-          for name in "Prerequisites (fetch and verify)"; do
+          for name in "Deploy-time values (prod)" "Prerequisites (fetch and verify)"; do
             step=".steps[] | select(.name == \"$name\") | del(.env.REQUIRE_VALUES) | ... comments = \"\""
             yq ".jobs.test $step" "$wf" > "$RUNNER_TEMP/step-test.yaml"
             yq ".jobs.deploy $step" "$wf" > "$RUNNER_TEMP/step-deploy.yaml"
