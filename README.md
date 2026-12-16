@@ -32,6 +32,7 @@ An organization secret named after the service (for example `MARKETS_ENV`, lines
 - Only secret settings go there; everything else belongs in `values-prod.yaml`. The deploy masks every single value in its log, so an ordinary short value would disappear from the whole deploy log.
 - The deploy writes a hash of the whole secret (never the values) into the Pod annotation `checksum/app-env`, so the Pods restart exactly when a setting changes.
 - A rollback (after a failed smoke test, or a manual run with an older `sha`) restores the image and the chart only. The Secret keeps its current settings: to undo a settings change, change the organization secret back and run the workflow by hand.
+- When the Helm upgrade or the smoke test fails, the deploy job prints why before any rollback step runs: the release's Pods with their last events, the namespace's `FailedScheduling` events, and for every node what it offers against what its Pods request (most often the answer is a node without room). The step only reads, never a Secret, and cannot fail the run; a read the deploy identity is not allowed (nodes are cluster-wide) is skipped with a note.
 
 ### Settings that depend on the public address (`public-host`, `host-values`)
 
