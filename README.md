@@ -18,8 +18,30 @@ Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipe
 | Event | Jobs | What happens |
 |---|---|---|
 | Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
-| Push to `main` | `test` → `build` → `deploy` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; Helm deploys exactly that image (by digest) to the `prod` namespace on AKS with `--rollback-on-failure --wait`; `helm test` runs the smoke test, and a failed smoke test rolls the release back to the previous revision |
-| Manual run (`workflow_dispatch`) | `deploy` | deploys the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
+| Push to `main` | `test` → `build` → `release` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; the new version (this commit's chart and exactly that image, by digest) is written into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the cluster |
+| Manual run (`workflow_dispatch`) | `release` | releases the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
+
+### Releasing a version (`release`)
+
+With `release: true` a merge never touches the cluster, so it works while the cluster is stopped; the cluster catches up at its next start. The job writes one file, `apps/versions/<service>.yaml` in `deployments`:
+
+```yaml
+revision: <the commit; Argo CD takes the chart from it>
+parameters:   # what "--set-string" is for Helm
+  - { name: image.digest, value: "sha256:...", forceString: true }
+  - { name: env.AUTH_ISSUER, value: "https://<host>/realms/chance", forceString: true }
+```
+
+- The caller passes `release-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}` and the secret `release-app-key: ${{ secrets.RELEASE_APP_KEY }}`: a GitHub App of the organization that may write into `deployments` and nowhere else. Each run gets a token for an hour.
+- The write names the file it replaces, so two runs never overwrite each other unseen: when GitHub refuses it because something changed in between, the job reads the file again and repeats, six times at most. A version that is there already is not written again.
+- `host-values` work as below. `set-values` and `secret-values` are refused, because the file is public.
+- To take prod back, run the workflow by hand with the older `sha`, or revert the commit in `deployments`. A version whose smoke test fails is taken back by `deployments` itself.
+- The smoke test needs Argo CD's hook next to Helm's ("What a service repository needs").
+- The caller keeps `id-token: write`: GitHub refuses the call when any job of this workflow asks for more than the caller grants, also one that is skipped.
+
+### Deploying from the pipeline (`deploy`)
+
+A caller without `release` deploys with Helm from the job `deploy`: `helm upgrade` to the `prod` namespace on AKS with `--rollback-on-failure --wait`, then `helm test`; a failed smoke test rolls the release back to the previous revision. It needs a running cluster, and the login to Azure is open to the repository `deployments` only, so a service that wants it back needs its own federated credential (repository `infrastructure`) first.
 
 The deploy logs in to Azure with OIDC (no stored cloud password), runs in the GitHub environment `production` (only `main` may deploy) and never runs two deploys of one service at the same time. If an earlier deploy was interrupted and left the Helm release stuck in `pending-*`, it stops before changing anything and prints the command that fixes it.
 
@@ -27,7 +49,7 @@ Queued runs: a newer push to a pull request cancels its older run. On `main` (pu
 
 ### Application settings
 
-An organization secret named after the service (for example `MARKETS_ENV`, lines of `KEY=value`) becomes the Kubernetes Secret `<service>-env`. Without it the Secret is left as it is.
+An organization secret named after the service (for example `MARKETS_ENV`, lines of `KEY=value`) becomes the Kubernetes Secret `<service>-env`. With `release` the repository `deployments` does that, for all services at once; what follows is about the job `deploy`. Without the secret the Secret is left as it is.
 
 - Only secret settings go there; everything else belongs in `values-prod.yaml`. The deploy masks every single value in its log, so an ordinary short value would disappear from the whole deploy log.
 - The deploy writes a hash of the whole secret (never the values) into the Pod annotation `checksum/app-env`, so the Pods restart exactly when a setting changes.
@@ -36,7 +58,7 @@ An organization secret named after the service (for example `MARKETS_ENV`, lines
 
 ### Settings that depend on the public address (`public-host`, `host-values`)
 
-Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own address and the return and checkout URLs depend on the gateway's public host, which is known only at deploy time. They stay empty in `values-prod.yaml` (a deploy without them stops at start instead of answering 401 or redirecting to localhost) and the pipeline fills them in from one organization variable, `PUBLIC_HOST` (a host name only: `chance.example.org`, no scheme, port or path). Each caller lists its own keys:
+Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own address and the return and checkout URLs depend on the gateway's public host, which is no literal in a service. They stay empty in `values-prod.yaml` (a service without them stops at start instead of answering 401 or redirecting to localhost) and the pipeline fills them in from one organization variable, `PUBLIC_HOST` (a host name only: `chance.example.org`, no scheme, port or path). Each caller lists its own keys:
 
 ```yaml
     with:
@@ -48,7 +70,7 @@ Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own
 - Each `KEY=TEMPLATE` line becomes `--set-string KEY=<template with {host} replaced>` for the chart checks with the prod values and for the deploy; the dev values keep their local addresses. Empty lines and lines starting with `#` are skipped.
 - The step "Host-dependent values (prod)" checks every line first: the host must be a lowercase name with a dot (no scheme, port or path), a key a value path (`env.AUTH_ISSUER`; `image`, `podAnnotations` and every key inside them are refused, the pipeline sets those itself), and a template may hold only letters, digits, `{host}` and `. _ ~ : / ? # @ % = + -` (so `--set-string` never splits it and the shell never reads it; a URL with `&` cannot be listed). The host values come before the pipeline's own values, so those always win.
 - The deploy stops with "set the organization variable PUBLIC_HOST" when a repository lists `host-values` and the variable is missing. The test job (Dependabot and fork pull requests get no organization variables) then checks every line with the stand-in host `public-host.invalid` and warns. The chart's `values.schema.json` still refuses a key the chart does not have.
-- The two copies of the step (test and deploy job) must stay equal: the `lint` workflow of this repository fails when they differ. It compares the whole step (script, `if:`, name, `env`) except the one `env` key that differs on purpose (`REQUIRE_HOST` here, `REQUIRE_VALUES` in "Deploy-time values (prod)") and without YAML comments; the same holds for the two other duplicated steps below.
+- The three copies of the step (test, release and deploy job) must stay equal: the `lint` workflow of this repository fails when they differ. It compares the whole step (script, `if:`, name, `env`) except the one `env` key that differs on purpose (`REQUIRE_HOST` here, `REQUIRE_VALUES` in "Deploy-time values (prod)") and without YAML comments; the same holds for the two other duplicated steps below.
 
 ### More prod values from organization variables and secrets (`set-values`, `secret-values`)
 
@@ -123,8 +145,9 @@ A repository whose chart needs other parts in the cluster (the gateway: the Gate
   - the image values `image.repository`, `image.tag` and `image.digest` (the Deployment uses `repository@digest` when the digest is set, otherwise `repository:tag`)
   - `podAnnotations: {}` in `values.yaml`, rendered into the Pod template of the Deployment (`spec.template.metadata.annotations`, via `with .Values.podAnnotations` and `toYaml . | nindent 8`)
   - the Secret `<service>-env` mounted read-only as files, one per key, at `/run/secrets/app` (`defaultMode: 0400`, readable through the Pod's `fsGroup`, `optional: true` because the Secret exists only when the organization secret is set), with `SECRETS_DIR` pointing at that folder: the service reads a key's file before the environment variable of that name, so a secret never sits in the process environment. A third-party image that cannot read files keeps `envFrom` with the `secretRef` `<service>-env`, and its chart says why
-  - a `helm test` hook in `templates/tests/` that calls the service's health endpoint; it must not mount `<service>-env` or print its environment or configuration, because `helm test --logs` writes to the public deploy log
-- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME`, `AZURE_CLIENT_ID` and, for a repository that passes `host-values`, `PUBLIC_HOST`, and the variables its `set-values` lines read; the secrets `DOCKERHUB_TOKEN`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (secrets, so the public deploy logs mask them), the secrets its `secret-values` lines read (the gateway: `ACME_EMAIL`) and optionally `<SERVICE>_ENV`; and an environment `production` limited to `main`
+  - a smoke test in `templates/tests/` that calls the service's health endpoint, with both hooks: `helm.sh/hook: test`, and `argocd.argoproj.io/hook: PostSync` with `argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded`, since Argo CD skips Helm's test hooks. A chart with one Argo CD hook needs them on all its hooks: Helm's are ignored then. The test tries several times, because the network rules of a new Pod hold a moment after it starts. It must not mount `<service>-env` or print its environment or configuration: `helm test --logs` writes to a public log
+- organization settings visible to the repository: the variables `DOCKERHUB_USERNAME`, `RELEASE_APP_CLIENT_ID` and, for a repository that passes `host-values`, `PUBLIC_HOST`; the secrets `DOCKERHUB_TOKEN` and `RELEASE_APP_KEY`. Its `<SERVICE>_ENV` is visible to `deployments` only
+- its name in `apps/values.yaml` of `deployments`
 - no local address in the prod values, or the pod-local ones listed in `helm/prod-local-allow.txt` ("Prod values hold no local address")
 
 ### A chart without an image (`build-image: false`)
@@ -139,7 +162,7 @@ A repository that is only a Helm chart, such as the message broker (the official
 | Image build without a push (pull requests), Buildx | run | skipped |
 | Job `build` (image built once, pushed to Docker Hub, digest) | on push to `main` | skipped |
 | Image digest lookup of a manual run | runs | skipped |
-| Job `deploy` | after `build` succeeded | after `test` succeeded (there is no `build` to vouch for it); Helm gets no `image.*` values |
+| Jobs `release` and `deploy` | after `build` succeeded | after `test` succeeded (there is no `build` to vouch for it), without `image.*` values |
 
 Unchanged: the job ids (`pipeline / test` stays the required check), the events, the permissions (the caller grants `id-token: write` to the `pipeline` job), the concurrency groups, the stuck-release check, the Azure login, `helm upgrade --rollback-on-failure --wait`, `helm test` and the rollback after a failed smoke test. A manual run redeploys the chart of that commit of `main` (input `sha`). The caller passes no `dockerhub-username`, `dockerhub-token`, `image-name` or `node-version` (they are not used), and the repository needs no `package.json`, `package-lock.json` or `Dockerfile`. The chart rules above still apply (`helm/` with `values-dev.yaml` and `values-prod.yaml`, a `helm test` hook), except that no image values are passed, so the chart must not require them, and `podAnnotations` and the Secret's mount (or `envFrom`) are needed only when the caller passes `app-env`. The output `image-digest` is empty.
 
@@ -152,7 +175,7 @@ A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
 
-GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `integration-tests`, `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secret `secret-values`.
+GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `release`, `release-client-id`, `integration-tests`, `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secrets `release-app-key` and `secret-values`.
 
 ### Tool versions
 
