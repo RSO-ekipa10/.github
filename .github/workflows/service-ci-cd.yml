@@ -4,9 +4,15 @@
 #
 #   pull request       test    workflow lint; npm lint, type check, unit tests with coverage;
 #                              chart lint and schema check with the dev and prod values; image build, no push
-#   push to main       test -> build   the image is built once, tagged sha-<full commit SHA>, pushed
-#                           -> deploy  Helm upgrade in the prod namespace, helm test, rollback when it fails
-#   manual run         deploy only, with an image that main already built (redeploy or roll back by SHA)
+#   push to main       test -> build    the image is built once, tagged sha-<full commit SHA>, pushed
+#                           -> release  the new version is written into the repository deployments, from
+#                                       where Argo CD brings it into the cluster
+#   manual run         release only, of an image that main already built (an older SHA takes prod back)
+#
+# Input release (default false) turns the job release on. It needs no cluster and no Azure login, so a
+# merge works while the cluster is stopped. It writes one file per service, apps/versions/<service>.yaml:
+# the commit whose chart runs and, as chart parameters, the image and the host values. The job deploy, straight
+# from the pipeline into the cluster with Helm, is what a caller without release gets; never both.
 #
 # Input build-image (default true). A service without code and image of its own, such as the
 # broker (the official NATS chart plus a few templates), passes build-image: false:
@@ -119,10 +125,20 @@ on:
         required: false
         default: prod
       deploy:
-        description: Deploy on pushes to main and on manual runs (false = test and build only)
+        description: Deploy with Helm on pushes to main and on manual runs (false = test and build only); without effect when release is true
         type: boolean
         required: false
         default: true
+      release:
+        description: Write the new version into the repository deployments on pushes to main and on manual runs, instead of deploying it from here
+        type: boolean
+        required: false
+        default: false
+      release-client-id:
+        description: Client ID of the GitHub App that may write into the repository deployments; pass vars.RELEASE_APP_CLIENT_ID
+        type: string
+        required: false
+        default: ""
       build-image:
         description: true = a Node.js service with a Dockerfile (npm checks, image build and push, image values for the chart); false = a chart without an image of its own (no Node.js steps, no image build, push or digest, no image values)
         type: boolean
@@ -199,6 +215,9 @@ on:
       app-env:
         description: Optional secret application settings as KEY=value lines; the deploy turns them into the Secret <service>-env
         required: false
+      release-app-key:
+        description: Private key of the GitHub App that may write into the repository deployments (org secret RELEASE_APP_KEY); needed with release true
+        required: false
       secret-values:
         # Not required either: Dependabot and fork pull requests get no organization secrets. A
         # caller that builds the lines with format() keeps the key, so the test job can name it and
@@ -251,11 +270,17 @@ jobs:
     steps:
       - name: Check the inputs
         # No image name check here: Dependabot and fork pull requests have no organization settings.
+        env:
+          RELEASE: ${{ inputs.release }}
+          MORE_VALUES: ${{ inputs.set-values != '' || secrets.secret-values != '' }}
         run: |
           die() { echo "::error::$*"; exit 1; }
           k8s_name='^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'
           [[ "$SERVICE" =~ $k8s_name ]] || die "service must be a lowercase name of letters, digits and dashes"
           [[ "$NAMESPACE" =~ $k8s_name ]] || die "namespace is not a valid Kubernetes name"
+          # A version file is public and holds the host values only.
+          [[ "$RELEASE" != true || "$MORE_VALUES" != true ]] \
+            || die "set-values and secret-values do not work with release: put the value into values-prod.yaml or the Secret"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -317,7 +342,7 @@ jobs:
           [[ "$version" == v4.* ]] || { echo "::error::expected Helm 4 ($HELM_VERSION), got $version"; exit 1; }
 
       - name: Host-dependent values (prod)
-        # Same script as the step of this name in the deploy job (keep both equal); here a missing
+        # Same script as the step of this name in the other jobs (keep all three equal); here a missing
         # public-host only switches to a stand-in host.
         env:
           REQUIRE_HOST: "false"
@@ -720,18 +745,26 @@ jobs:
           echo "No unlisted local address in the $checked string values of the prod values."
 
       - name: Chart has a smoke test (helm test hook)
-        # Without a test hook, "helm test" after the deploy passes and has checked nothing.
-        if: inputs.deploy
+        # Without a test hook the smoke test passes and has checked nothing.
+        if: inputs.deploy || inputs.release
+        env:
+          RELEASE: ${{ inputs.release }}
         run: |
+          rendered="$RUNNER_TEMP/hooks.yaml"
           image_args=()
           if [[ "$WITH_IMAGE" == true ]]; then
             image_args=(--set-string "image.repository=$IMAGE" --set-string "image.tag=sha-$GITHUB_SHA")
           fi
           host_args=()
           if [[ -s "$RUNNER_TEMP/host-args" ]]; then mapfile -d '' -t host_args < "$RUNNER_TEMP/host-args"; fi
-          helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" "${host_args[@]}" "${image_args[@]}" \
-            | grep -Eq 'helm\.sh/hook"?:[[:space:]]*"?test' \
+          helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" "${host_args[@]}" "${image_args[@]}" > "$rendered"
+          grep -Eq 'helm\.sh/hook"?:[[:space:]]*"?test' "$rendered" \
             || { echo "::error::no helm test hook in the chart (templates/tests/): the smoke test would check nothing"; exit 1; }
+          [[ "$RELEASE" == true ]] || exit 0
+          # Argo CD skips Helm's test hooks, and once a chart has one of its own it ignores all of Helm's.
+          missing=$(yq ea '[select(.metadata.annotations["helm.sh/hook"] != null and .metadata.annotations["argocd.argoproj.io/hook"] == null) | .kind + "/" + .metadata.name] | .[]' "$rendered")
+          [[ -z "$missing" ]] \
+            || { echo "::error::a Helm hook without Argo CD's beside it (argocd.argoproj.io/hook), so it would never run: ${missing//$'\n'/, }"; exit 1; }
 
       - name: Set up Docker Buildx
         if: github.event_name == 'pull_request' && inputs.build-image
@@ -808,13 +841,213 @@ jobs:
           - Digest: \`$DIGEST\`
           EOF
 
+  release:
+    needs: [test, build]
+    # As for the job deploy: a push needs its tests and its image, a manual run skips both on purpose.
+    if: >-
+      ${{ !cancelled() && inputs.release && github.ref == 'refs/heads/main' && (
+        (github.event_name == 'push' && needs.test.result == 'success'
+          && (needs.build.result == 'success' || !inputs.build-image))
+        || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      # Two runs of one repository write the same file: one after the other, and the newest commit wins.
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      SHA: ${{ inputs.sha || github.sha }}
+      BUILT_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: Check the inputs
+        env:
+          CLIENT_ID: ${{ inputs.release-client-id }}
+          APP_KEY: ${{ secrets.release-app-key }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          k8s_name='^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || die "sha must be a full commit SHA of 40 characters"
+          [[ "$SERVICE" =~ $k8s_name ]] || die "service must be a lowercase name of letters, digits and dashes"
+          if [[ "$WITH_IMAGE" == true ]]; then
+            [[ "$IMAGE" =~ ^docker\.io/[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]] \
+              || die "invalid image name: is the organization variable DOCKERHUB_USERNAME visible to this repository?"
+          fi
+          [[ -n "$CLIENT_ID" ]] \
+            || die "release-client-id is empty: set the organization variable RELEASE_APP_CLIENT_ID and pass it in"
+          [[ -n "$APP_KEY" ]] \
+            || die "no release-app-key: is the organization secret RELEASE_APP_KEY visible to this repository?"
+
+      - name: Host-dependent values (prod)
+        # Same script as the step of this name in the other jobs (keep all three equal); here host-values
+        # without a public-host stops the deploy, so prod never starts with an empty issuer or a
+        # localhost address.
+        env:
+          REQUIRE_HOST: "true"
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          out="$RUNNER_TEMP/host-args"
+          : > "$out"
+          lines=()
+          while IFS= read -r raw || [[ -n "$raw" ]]; do
+            line="${raw#"${raw%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" || "$line" == '#'* ]]; then continue; fi
+            lines+=("$line")
+          done <<< "$HOST_VALUES"
+          if (( ${#lines[@]} == 0 )); then
+            echo "No host-values: nothing depends on the public host."
+            exit 0
+          fi
+          host=$PUBLIC_HOST
+          if [[ -z "$host" ]]; then
+            [[ "$REQUIRE_HOST" != true ]] \
+              || die "host-values is set but public-host is empty: set the organization variable PUBLIC_HOST and pass it in"
+            # Dependabot and fork pull requests get no organization variables: check the lines with a stand-in.
+            host=public-host.invalid
+            echo "::warning::public-host is empty: the prod chart checks use the stand-in host $host"
+          fi
+          label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+          host_re="^${label}(\\.${label})+$"
+          [[ "$host" =~ $host_re ]] \
+            || die "public-host must be a lowercase host name with at least one dot, without scheme, port or path"
+          key_re='^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_])?$'
+          template_re='^[A-Za-z0-9._~:/?#@%=+{}-]+$'
+          for line in "${lines[@]}"; do
+            [[ "$line" == *=* ]] || die "host-values line without '=': $line"
+            key=${line%%=*}
+            template=${line#*=}
+            [[ "$key" =~ $key_re ]] || die "host-values key is not a chart value path: $key"
+            case $key in
+              image | image.* | podAnnotations | podAnnotations.*)
+                die "host-values may not set $key: the pipeline sets the image values and Pod annotations itself" ;;
+            esac
+            [[ "$template" =~ $template_re ]] \
+              || die "the host-values template of $key may hold only letters, digits, {host} and . _ ~ : / ? # @ % = + -"
+            [[ "$template" == *'{host}'* ]] || die "the host-values template of $key has no {host}"
+            value=${template//\{host\}/$host}
+            [[ "$value" != *[{}]* ]] || die "the host-values template of $key has a brace outside {host}"
+            printf '%s\0' --set-string "$key=$value" >> "$out"
+            echo "$key=$value"
+          done
+
+      - name: A manual run releases only a commit of main
+        # The image lookup below proves that an image exists; this proves that it and the chart
+        # come from a commit on main, not from an unmerged branch or a fork.
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SHA...$GITHUB_SHA" --jq .status) \
+            || { echo "::error::commit $SHA not found in $GITHUB_REPOSITORY (or the GitHub API failed, see above)"; exit 1; }
+          case "$status" in
+            ahead | identical) ;;
+            *) echo "::error::commit $SHA is not on main (compare status: $status)"; exit 1 ;;
+          esac
+
+      - name: Image digest (from the build, or looked up for a manual run)
+        id: image
+        if: inputs.build-image
+        run: |
+          digest=$BUILT_DIGEST
+          if [[ -z "$digest" ]]; then
+            digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SHA" --format '{{.Manifest.Digest}}') \
+              || { echo "::error::$IMAGE:sha-$SHA is not on Docker Hub (built by a push to main?) or the repository is private"; exit 1; }
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected image digest '$digest'"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Token for the repository deployments
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.release-client-id }}
+          private-key: ${{ secrets.release-app-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: deployments
+          permission-contents: write
+
+      - name: Write the version
+        id: write
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TARGET: ${{ github.repository_owner }}/deployments
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          file="$RUNNER_TEMP/version.yaml"
+          # A parameter with forceString is what "--set-string" is on Helm's command line.
+          {
+            echo "# Written by the pipeline of $GITHUB_REPOSITORY. Reverting the commit brings the version before it back."
+            echo "revision: $SHA"
+            echo "parameters:"
+          } > "$file"
+          parameter() { # name, value
+            name="$1" value="$2" yq -i '.parameters += [{"name": strenv(name), "value": strenv(value), "forceString": true}]' "$file"
+          }
+          if [[ "$WITH_IMAGE" == true ]]; then
+            parameter image.repository "$IMAGE"
+            parameter image.tag "sha-$SHA"
+            parameter image.digest "$DIGEST"
+          fi
+          mapfile -d '' -t pairs < "$RUNNER_TEMP/host-args"
+          for (( i = 1; i < ${#pairs[@]}; i += 2 )); do
+            parameter "${pairs[i]%%=*}" "${pairs[i]#*=}"
+          done
+          yq -e '.parameters' "$file" > /dev/null 2>&1 || yq -i '.parameters = []' "$file"
+          cat "$file"
+
+          path="apps/versions/$SERVICE.yaml"
+          # GitHub refuses the write when somebody else changed the file or the branch in between: read
+          # it again and repeat. Other services write other files, so nothing of theirs is lost.
+          for attempt in 1 2 3 4 5 6; do
+            current=$(gh api "repos/$TARGET/contents/$path?ref=main" --jq '.sha + " " + (.content | gsub("\n"; ""))' 2> "$RUNNER_TEMP/read.err") || {
+              grep -q 'HTTP 404' "$RUNNER_TEMP/read.err" || { cat "$RUNNER_TEMP/read.err" >&2; exit 1; }
+              current=""
+            }
+            if [[ -n "$current" ]] && base64 -d <<< "${current#* }" | cmp -s - "$file"; then
+              echo "result=already the version of prod" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            args=(-f "message=Release $SERVICE ${SHA:0:7}" -f branch=main -f "content=$(base64 -w 0 "$file")")
+            [[ -z "$current" ]] || args+=(-f "sha=${current%% *}")
+            if commit=$(gh api -X PUT "repos/$TARGET/contents/$path" "${args[@]}" --jq .commit.html_url 2> "$RUNNER_TEMP/write.err"); then
+              echo "result=$commit" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            grep -qE 'HTTP (409|422)' "$RUNNER_TEMP/write.err" || { cat "$RUNNER_TEMP/write.err" >&2; exit 1; }
+            sleep $(( attempt * 2 + RANDOM % 5 ))
+          done
+          cat "$RUNNER_TEMP/write.err" >&2
+          echo "::error::could not write $path into $TARGET after $attempt attempts"
+          exit 1
+
+      - name: Release summary
+        env:
+          RESULT: ${{ steps.write.outputs.result }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          image_row="\`$IMAGE@$DIGEST\`"
+          [[ "$WITH_IMAGE" == true ]] || image_row="none (a chart without an image)"
+          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+          ### Release of $SERVICE
+
+          | | |
+          |---|---|
+          | Commit | \`$SHA\` |
+          | Image | $image_row |
+          | Written | $RESULT |
+
+          Argo CD brings it into the cluster within a few minutes, or at the next start of the cluster.
+          EOF
+
   deploy:
     needs: [test, build]
     # A push deploys only after a successful build, which needs a successful test itself. Without
     # an image (build-image: false) there is no build job, so the test job is checked here. A
     # manual run skips test and build on purpose; !cancelled() lets this job run after them.
     if: >-
-      ${{ !cancelled() && inputs.deploy && github.ref == 'refs/heads/main' && (
+      ${{ !cancelled() && inputs.deploy && !inputs.release && github.ref == 'refs/heads/main' && (
         (github.event_name == 'push' && needs.test.result == 'success'
           && (needs.build.result == 'success' || !inputs.build-image))
         || github.event_name == 'workflow_dispatch') }}
@@ -863,7 +1096,7 @@ jobs:
             || die "azure-subscription-id is empty or not an ID: set the organization secret AZURE_SUBSCRIPTION_ID and pass it in"
 
       - name: Host-dependent values (prod)
-        # Same script as the step of this name in the test job (keep both equal); here host-values
+        # Same script as the step of this name in the other jobs (keep all three equal); here host-values
         # without a public-host stops the deploy, so prod never starts with an empty issuer or a
         # localhost address.
         env:
