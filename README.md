@@ -17,7 +17,7 @@ Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipe
 
 | Event | Jobs | What happens |
 |---|---|---|
-| Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
+| Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
 | Push to `main` | `test` → `build` → `deploy` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; Helm deploys exactly that image (by digest) to the `prod` namespace on AKS with `--rollback-on-failure --wait`; `helm test` runs the smoke test, and a failed smoke test rolls the release back to the previous revision |
 | Manual run (`workflow_dispatch`) | `deploy` | deploys the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
 
@@ -116,6 +116,7 @@ A repository whose chart needs other parts in the cluster (the gateway: the Gate
 ### What a service repository needs
 
 - `package.json` with the scripts `lint`, `typecheck` and `test` (the test runner runs once and accepts `--coverage`, for example `vitest run`) and a committed `package-lock.json`
+- for `integration-tests: true`, also the script `test:integration`: tests against real neighbours (PostgreSQL, NATS, Keycloak) that start the containers they need themselves, for example with Testcontainers. The runner has a Docker daemon and no credentials, so the images must be public. A test that needs something the runner does not have skips itself
 - a `Dockerfile` in the repository root
 - a public Docker Hub repository `<DOCKERHUB_USERNAME>/<service>`: the cluster and the image lookup of a manual run pull without credentials (set *Settings > Default privacy* on Docker Hub to Public before the first push, or create the repository as public by hand)
 - a Helm chart in `helm/` with `values-dev.yaml` and `values-prod.yaml`, with:
@@ -133,6 +134,7 @@ A repository that is only a Helm chart, such as the message broker (the official
 | Step | `build-image: true` (default) | `build-image: false` |
 |---|---|---|
 | Node.js steps of `test` (setup, `npm ci`, lint, type check, tests with coverage, the `test-reports` artifact) | run | skipped |
+| Integration tests (`integration-tests: true`) | run when asked for | skipped |
 | Workflow lint, Helm 4 check, chart lint and schema check, `helm test` hook check | run, the chart gets `image.repository` and `image.tag` | run, the chart gets no image values |
 | Image build without a push (pull requests), Buildx | run | skipped |
 | Job `build` (image built once, pushed to Docker Hub, digest) | on push to `main` | skipped |
@@ -150,7 +152,7 @@ A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
 
-GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secret `secret-values`.
+GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `integration-tests`, `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secret `secret-values`.
 
 ### Tool versions
 

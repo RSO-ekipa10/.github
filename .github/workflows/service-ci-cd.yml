@@ -20,6 +20,11 @@
 #     login, Helm, the smoke test and the rollback
 # dockerhub-username, dockerhub-token, image-name and node-version are then not needed.
 #
+# Input integration-tests (default false). true also runs "npm run test:integration" in the test
+# job, after the unit tests: the tests that need a real PostgreSQL, NATS or Keycloak, which they
+# start themselves as containers on the runner. A step and not a job of its own, so "pipeline / test"
+# stays the one check the ruleset has to require.
+#
 # Inputs public-host and host-values. Chart values that depend on the public address (token
 # issuer, return and checkout URLs) stay out of values-prod.yaml: the caller passes the
 # organization variable PUBLIC_HOST and lists its own keys as KEY=TEMPLATE lines, for example
@@ -123,6 +128,11 @@ on:
         type: boolean
         required: false
         default: true
+      integration-tests:
+        description: Also run "npm run test:integration" in the test job; the tests start the containers they need on the runner (not used with build-image false)
+        type: boolean
+        required: false
+        default: false
       sha:
         description: Manual runs only; full SHA of a commit on main whose image is on Docker Hub (empty = the run's commit)
         type: string
@@ -278,6 +288,12 @@ jobs:
         # "test" must run the runner once (vitest run, not watch mode); it writes coverage/ and
         # optionally reports/junit.xml.
         run: npm test -- --coverage
+
+      - name: Integration tests
+        if: inputs.build-image && inputs.integration-tests
+        # Pulling the images is most of it; past this limit a container hangs.
+        timeout-minutes: 8
+        run: npm run test:integration
 
       - name: Keep the test and coverage reports
         if: always() && inputs.build-image
