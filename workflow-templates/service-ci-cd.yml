@@ -45,6 +45,7 @@ jobs:
       dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
       azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
       sha: ${{ inputs.sha }}
+      # integration-tests: true # once package.json has the script test:integration
     secrets:
       # Named secrets, no "inherit": the shared workflow gets nothing else.
       dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
