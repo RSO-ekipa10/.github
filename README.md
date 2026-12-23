@@ -186,7 +186,7 @@ A repository whose chart needs other parts in the cluster (the gateway: the Gate
 
 - `package.json` with the scripts `lint`, `typecheck` and `test` (the test runner runs once and accepts `--coverage`, for example `vitest run`) and a committed `package-lock.json`
 - for `integration-tests: true`, also the script `test:integration`: tests against real neighbours (PostgreSQL, NATS, Keycloak) that start the containers they need themselves, for example with Testcontainers. The runner has a Docker daemon and no credentials, so the images must be public. A test that needs something the runner does not have skips itself
-- a `Dockerfile` in the repository root
+- a `Dockerfile` in the repository root. The image that is pushed is built with the argument `VERSION`, the full commit SHA: with `ARG VERSION` in its last stage the service can say which version it is (put it after the steps that take long, since it changes with every commit)
 - its own OpenAPI files, where it has any, named `contracts/openapi.yaml` and `contracts/internal.openapi.yaml`, and its SQL migrations in `migrations/`: other names are not checked ("Contracts and migrations work with the version before")
 - a public Docker Hub repository `<DOCKERHUB_USERNAME>/<service>`: the cluster and the image lookup of a manual run pull without credentials (set *Settings > Default privacy* on Docker Hub to Public before the first push, or create the repository as public by hand)
 - a Helm chart in `helm/` with `values-dev.yaml` and `values-prod.yaml`, with:
