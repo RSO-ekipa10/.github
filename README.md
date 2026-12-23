@@ -17,7 +17,7 @@ Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipe
 
 | Event | Jobs | What happens |
 |---|---|---|
-| Pull request | `test` | workflow lint, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
+| Pull request | `test` | workflow lint, a comparison of the service's contracts with the base branch, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
 | Push to `main` | `test` → `build` → `release` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; the new version (this commit's chart and exactly that image, by digest) is written into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the cluster |
 | Manual run (`workflow_dispatch`) | `release` | releases the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
 
@@ -108,6 +108,27 @@ The step "Prod values hold no local address" (test job, after the chart lint) st
   Paths are written as the error prints them: keys joined with `.`, list items as `[N]`. A listed path whose value no longer holds a local address gives a warning (remove the line).
 - The chart must not have its own template `templates/zz-ci-prod-values.yaml` (the check adds one of that name).
 
+### Contracts work with the version before
+
+During an update two versions of a service answer the same clients, and the clients follow later. A change of an API therefore takes two pull requests: the new beside the old first, the old away once nobody uses it. The step "Contracts work with the version before" (test job, pull requests only) compares the service's own contracts with the base branch ([oasdiff](https://github.com/oasdiff/oasdiff), `breaking`) and fails when a client of the base would break: a path, a response field or an accepted value is gone, a request needs a new field, a limit got narrower, a response may hold an enum value the client has never seen. What oasdiff is not sure about is a warning.
+
+- The service's own contracts are `contracts/openapi.yaml` and `contracts/internal.openapi.yaml`. Any other `*.openapi.yaml` (`contracts/audit.openapi.yaml` in `audit-export`, everything in `contracts/external/`) describes a service this one calls and is not compared. A new contract passes, a removed or renamed one fails.
+- An intended break is written down in `contracts/accepted-breaks.txt`, one finding per line exactly as the check prints it, then ` # ` and the reason; empty lines and `#` lines are skipped, and a line without a reason fails. The log of the failed step has the lines ready to copy:
+
+  ```text
+  # FINDING # REASON
+  GET /v1/orders/{id}/status API path removed without deprecation # its only caller reads /v1/orders/{id} since 0.4.0
+  contracts/internal.openapi.yaml removed # no other service calls this one any more
+  ```
+
+  A line counts only in the pull request that adds it, so it is reviewed with its change and never covers a later one. Old lines may stay as a record.
+- Not seen: events (`contracts/asyncapi.yaml`) and `.proto` files, which the services check themselves; behaviour that changes behind the same contract; and a contract split over several files, since a `$ref` into another file is refused.
+- The same comparison before a push:
+
+  ```sh
+  docker run --rm -v "$PWD":/repo:ro -w /repo docker.io/tufin/oasdiff:v1.46.0 breaking --flatten-allof origin/main:contracts/openapi.yaml contracts/openapi.yaml
+  ```
+
 ### Third-party charts and CRDs before the chart (`prerequisite-manifests`, `prerequisite-charts`)
 
 A repository whose chart needs other parts in the cluster (the gateway: the Gateway API CRDs, cert-manager and Traefik) lists them, and the pipeline installs them before the repository's own chart on every deploy:
@@ -179,11 +200,12 @@ GitHub refuses a caller that passes an input the pinned commit does not have ("I
 
 ### Tool versions
 
-Dependabot only moves pinned actions (and, in the services, the pinned shared workflow). It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE` and `KUBECONFORM_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
+Dependabot only moves pinned actions (and, in the services, the pinned shared workflow). It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE`, `KUBECONFORM_IMAGE` and `OASDIFF_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
 
 ```sh
 docker buildx imagetools inspect docker.io/rhysd/actionlint:<tag> --format '{{.Manifest.Digest}}'
 docker buildx imagetools inspect ghcr.io/yannh/kubeconform:<tag> --format '{{.Manifest.Digest}}'
+docker buildx imagetools inspect docker.io/tufin/oasdiff:<tag> --format '{{.Manifest.Digest}}'
 ```
 
 ### Organization Actions policy (optional, not enabled)

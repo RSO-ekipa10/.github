@@ -2,8 +2,9 @@
 # A service calls it from its .github/workflows/ci-cd.yml in a job with the id "pipeline", which
 # makes the check that the branch ruleset requires "pipeline / test".
 #
-#   pull request       test    workflow lint; npm lint, type check, unit tests with coverage;
-#                              chart lint and schema check with the dev and prod values; image build, no push
+#   pull request       test    workflow lint; the contracts compared with the base branch; npm lint, type
+#                              check, unit tests with coverage; chart lint and schema check with the dev
+#                              and prod values; image build, no push
 #   push to main       test -> build    the image is built once, tagged sha-<full commit SHA>, pushed
 #                           -> release  the new version is written into the repository deployments, from
 #                                       where Argo CD brings it into the cluster
@@ -51,6 +52,10 @@
 # refused, and a key may be set only once across host-values, set-values and secret-values, never
 # together with a key inside it (Helm applies --set-file after every --set-string); an empty value
 # (a variable or secret that is not set) stops the deploy (the test job warns and drops the line).
+#
+# Step "Contracts work with the version before" (test job, pull requests only). Fails when the
+# service's own OpenAPI files break a client of the base branch, unless the finding is listed with
+# a reason in contracts/accepted-breaks.txt.
 #
 # Step "Prod values hold no local address" (test job). Renders .Values exactly as the deploy
 # passes them and fails on a string value holding a loopback or unspecified address (localhost and
@@ -260,6 +265,7 @@ env:
   KUBECTL_VERSION: v1.35.10 # minor version of the cluster
   ACTIONLINT_IMAGE: docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+  OASDIFF_IMAGE: docker.io/tufin/oasdiff:v1.46.0@sha256:67581554d27e2ea46d16723da327be473d4d5480541f57dabb91fee8a7ae06cf
 
 jobs:
   test:
@@ -284,10 +290,64 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2 # a pull request's merge commit and its base, for the comparison below
           persist-credentials: false
 
       - name: Lint the workflows (actionlint with shellcheck)
         run: docker run --rm -v "$PWD":/repo -w /repo "$ACTIONLINT_IMAGE" -color
+
+      - name: Contracts work with the version before
+        # During an update two versions serve the same clients, and clients follow later. HEAD is the merge
+        # of the pull request and HEAD^1 its base, so what others merged meanwhile is no difference.
+        if: github.event_name == 'pull_request'
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          git rev-parse --verify --quiet HEAD^2 > /dev/null || die "HEAD is not the merge commit of a pull request"
+          base=$(git rev-parse HEAD^1)
+          # Intended breaks, one "FINDING # REASON" per line. Only lines this pull request adds count, so
+          # an old one never covers a new break.
+          accepted_file=contracts/accepted-breaks.txt
+          declare -A accepted=()
+          while IFS= read -r line; do
+            line=${line%$'\r'}
+            if [[ -z "${line//[[:space:]]/}" || "$line" == '#'* ]]; then continue; fi
+            [[ "$line" == *' # '*[![:space:]]* ]] || die "$accepted_file: a line without a reason (FINDING # REASON): $line"
+            accepted["${line%% # *}"]=${line#* # }
+          done < <(git diff --unified=0 "$base" HEAD -- "$accepted_file" | sed -n '/^+++ /d; s/^+//p')
+          refused=()
+          report() { # file, finding
+            if [[ -n "${accepted[$2]+listed}" ]]; then
+              echo "Accepted: $2 (${accepted[$2]})"
+            else
+              echo "::error file=$1::${2//%/%25}"
+              refused+=("$2")
+            fi
+          }
+
+          # The service's own contracts by name; any other *.openapi.yaml describes a service it calls.
+          for file in contracts/openapi.yaml contracts/internal.openapi.yaml; do
+            git cat-file -e "$base:$file" 2> /dev/null || continue # none, or a new one without clients
+            if ! git cat-file -e "HEAD:$file" 2> /dev/null; then report "$file" "$file removed"; continue; fi
+            if git diff --quiet "$base" HEAD -- "$file"; then continue; fi
+            echo "Comparing $file with the base"
+            git show "$base:$file" > "$RUNNER_TEMP/base.yaml"
+            # No network and no external $ref: the file may come from a fork. --flatten-allof, or a schema
+            # moved into an allOf reads as removed.
+            docker run --rm --network none -v "$RUNNER_TEMP/base.yaml":/base.yaml:ro -v "$PWD/$file":/head.yaml:ro \
+              "$OASDIFF_IMAGE" breaking --flatten-allof --allow-external-refs=false -f json /base.yaml /head.yaml \
+              > "$RUNNER_TEMP/findings.json" || die "oasdiff could not compare $file with the base"
+            jq -r '.[] | "\(.level) \([.operation // .section, .path // empty, .text] | join(" ") | gsub("\\s+"; " "))"' \
+              "$RUNNER_TEMP/findings.json" > "$RUNNER_TEMP/findings"
+            while read -r level finding; do
+              if (( level >= 3 )); then report "$file" "$finding"; else echo "::warning file=$file::${finding//%/%25}"; fi
+            done < "$RUNNER_TEMP/findings"
+          done
+
+          if (( ${#refused[@]} > 0 )); then
+            echo "If the break is intended, add these lines to $accepted_file, each with its reason:"
+            printf '%s # <reason>\n' "${refused[@]}"
+            die "the version before does not work with this (findings: ${#refused[@]}): add the new beside the old and take the old away once nobody uses it, or accept the break in $accepted_file (the log has the lines)"
+          fi
 
       # Node.js steps, up to the reports: only for a service with code (build-image: true).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
