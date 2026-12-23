@@ -17,7 +17,7 @@ Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipe
 
 | Event | Jobs | What happens |
 |---|---|---|
-| Pull request | `test` | workflow lint, a comparison of the service's contracts with the base branch, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
+| Pull request | `test` | workflow lint, a check that contracts and migrations work with the version before, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
 | Push to `main` | `test` → `build` → `release` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; the new version (this commit's chart and exactly that image, by digest) is written into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the cluster |
 | Manual run (`workflow_dispatch`) | `release` | releases the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
 
@@ -108,26 +108,52 @@ The step "Prod values hold no local address" (test job, after the chart lint) st
   Paths are written as the error prints them: keys joined with `.`, list items as `[N]`. A listed path whose value no longer holds a local address gives a warning (remove the line).
 - The chart must not have its own template `templates/zz-ci-prod-values.yaml` (the check adds one of that name).
 
-### Contracts work with the version before
+### Contracts and migrations work with the version before
 
-During an update two versions of a service answer the same clients, and the clients follow later. A change of an API therefore takes two pull requests: the new beside the old first, the old away once nobody uses it. The step "Contracts work with the version before" (test job, pull requests only) compares the service's own contracts with the base branch ([oasdiff](https://github.com/oasdiff/oasdiff), `breaking`) and fails when a client of the base would break: a path, a response field or an accepted value is gone, a request needs a new field, a limit got narrower, a response may hold an enum value the client has never seen. What oasdiff is not sure about is a warning.
+During an update two versions of a service run on one database and answer the same clients, and the clients follow later. A change of the API or of the schema therefore takes two pull requests: the new beside the old first, the old away once nobody uses it. The step "Contracts and migrations work with the version before" (test job, pull requests only) compares the merge of the pull request with its base branch and fails when the version before, or a client of it, would break. It needs no secret, so it works for forks and Dependabot, and a pull request without such files passes it at once.
 
-- The service's own contracts are `contracts/openapi.yaml` and `contracts/internal.openapi.yaml`. Any other `*.openapi.yaml` (`contracts/audit.openapi.yaml` in `audit-export`, everything in `contracts/external/`) describes a service this one calls and is not compared. A new contract passes, a removed or renamed one fails.
-- An intended break is written down in `contracts/accepted-breaks.txt`, one finding per line exactly as the check prints it, then ` # ` and the reason; empty lines and `#` lines are skipped, and a line without a reason fails. The log of the failed step has the lines ready to copy:
+**Contracts.** The service's own OpenAPI files, `contracts/openapi.yaml` and `contracts/internal.openapi.yaml`, are compared with [oasdiff](https://github.com/oasdiff/oasdiff) (`breaking`). Refused: a path, a response field or an accepted value is gone, a request needs a new field, a limit got narrower, a response may hold an enum value the client has never seen. What oasdiff is not sure about is a warning. A new contract passes, a removed or renamed one fails. Any other `*.openapi.yaml` (`contracts/audit.openapi.yaml` in `web`, everything in `contracts/external/`) describes a service this one calls and is not compared.
 
-  ```text
-  # FINDING # REASON
-  GET /v1/orders/{id}/status API path removed without deprecation # its only caller reads /v1/orders/{id} since 0.4.0
-  contracts/internal.openapi.yaml removed # no other service calls this one any more
-  ```
+**Migrations** (`migrations/**/*.sql`). A file that is on the base has run: it may not be changed, renamed or removed. Not even a comment may change, because the services store a checksum of the whole file and do not start when it differs. A new file is refused when it holds one of these and does not say why that is safe:
 
-  A line counts only in the pull request that adds it, so it is reviewed with its change and never covers a later one. Old lines may stay as a record.
-- Not seen: events (`contracts/asyncapi.yaml`) and `.proto` files, which the services check themselves; behaviour that changes behind the same contract; and a contract split over several files, since a `$ref` into another file is refused.
-- The same comparison before a push:
+| Statement | What the version before does |
+|---|---|
+| `DROP` of anything but an index, a constraint or a `NOT NULL` | reads or writes what is gone |
+| `RENAME`, `SET SCHEMA`, `ALTER COLUMN ... TYPE` | does not find it, or finds another type |
+| `SET NOT NULL`, or a new `NOT NULL` column without a default | leaves the column empty in its inserts |
+| `ENABLE ROW LEVEL SECURITY` | does not name the tenant the policies ask for, so it finds no rows |
 
-  ```sh
-  docker run --rm -v "$PWD":/repo:ro -w /repo docker.io/tufin/oasdiff:v1.46.0 breaking --flatten-allof origin/main:contracts/openapi.yaml contracts/openapi.yaml
-  ```
+A table that the same pull request creates may be altered freely. The reason is a comment in the file, which also counts for its other statements:
+
+```sql
+-- contract: nothing has read or written this column since 0.8.0
+ALTER TABLE shared.tenants DROP COLUMN created_by;
+```
+
+**An intended break** of a contract, or a change of an old migration (one that never got through anywhere, for example), is written down in `contracts/accepted-breaks.txt`: one finding per line exactly as the check prints it, then ` # ` and the reason. Empty lines and `#` lines are skipped, and a line without a reason fails. The log of the failed step has the lines ready to copy:
+
+```text
+# FINDING # REASON
+GET /v1/orders/{id}/status API path removed without deprecation # its only caller reads /v1/orders/{id} since 0.4.0
+migrations/004_prices.sql changed # it failed on every database, so none has recorded it
+```
+
+A line counts only in the pull request that adds it, so it is reviewed with its change and never covers a later one. Old lines may stay as a record.
+
+**Not seen:**
+
+- events: a service's tests hold what it sends against `contracts/asyncapi.yaml`, but nothing compares that file with the base
+- `.proto` files (`trading` runs `buf breaking` on its own), and behaviour that changes behind the same contract
+- a contract split over several files: a `$ref` into another file is refused
+- a new constraint, unique index or trigger that refuses what the version before writes, and a dropped constraint it relied on (`ON CONFLICT`)
+- what a migration does to the rows (`UPDATE`, `DELETE`), how long it locks a table, and SQL put together in a string (`EXECUTE`)
+- whether a reason is true: that is for the review
+
+The contract comparison before a push:
+
+```sh
+docker run --rm -v "$PWD":/repo:ro -w /repo docker.io/tufin/oasdiff:v1.46.0 breaking --flatten-allof origin/main:contracts/openapi.yaml contracts/openapi.yaml
+```
 
 ### Third-party charts and CRDs before the chart (`prerequisite-manifests`, `prerequisite-charts`)
 
@@ -161,6 +187,7 @@ A repository whose chart needs other parts in the cluster (the gateway: the Gate
 - `package.json` with the scripts `lint`, `typecheck` and `test` (the test runner runs once and accepts `--coverage`, for example `vitest run`) and a committed `package-lock.json`
 - for `integration-tests: true`, also the script `test:integration`: tests against real neighbours (PostgreSQL, NATS, Keycloak) that start the containers they need themselves, for example with Testcontainers. The runner has a Docker daemon and no credentials, so the images must be public. A test that needs something the runner does not have skips itself
 - a `Dockerfile` in the repository root
+- its own OpenAPI files, where it has any, named `contracts/openapi.yaml` and `contracts/internal.openapi.yaml`, and its SQL migrations in `migrations/`: other names are not checked ("Contracts and migrations work with the version before")
 - a public Docker Hub repository `<DOCKERHUB_USERNAME>/<service>`: the cluster and the image lookup of a manual run pull without credentials (set *Settings > Default privacy* on Docker Hub to Public before the first push, or create the repository as public by hand)
 - a Helm chart in `helm/` with `values-dev.yaml` and `values-prod.yaml`, with:
   - the image values `image.repository`, `image.tag` and `image.digest` (the Deployment uses `repository@digest` when the digest is set, otherwise `repository:tag`)
@@ -179,7 +206,7 @@ A repository that is only a Helm chart, such as the message broker (the official
 |---|---|---|
 | Node.js steps of `test` (setup, `npm ci`, lint, type check, tests with coverage, the `test-reports` artifact) | run | skipped |
 | Integration tests (`integration-tests: true`) | run when asked for | skipped |
-| Workflow lint, Helm 4 check, chart lint and schema check, `helm test` hook check | run, the chart gets `image.repository` and `image.tag` | run, the chart gets no image values |
+| Workflow lint, check of contracts and migrations, Helm 4 check, chart lint and schema check, `helm test` hook check | run, the chart gets `image.repository` and `image.tag` | run, the chart gets no image values |
 | Image build without a push (pull requests), Buildx | run | skipped |
 | Job `build` (image built once, pushed to Docker Hub, digest) | on push to `main` | skipped |
 | Image digest lookup of a manual run | runs | skipped |
