@@ -2,8 +2,9 @@
 # A service calls it from its .github/workflows/ci-cd.yml in a job with the id "pipeline", which
 # makes the check that the branch ruleset requires "pipeline / test".
 #
-#   pull request       test    workflow lint; npm lint, type check, unit tests with coverage;
-#                              chart lint and schema check with the dev and prod values; image build, no push
+#   pull request       test    workflow lint; contracts and migrations against the base branch; npm lint, type
+#                              check, unit tests with coverage; chart lint and schema check with the dev
+#                              and prod values; image build, no push
 #   push to main       test -> build    the image is built once, tagged sha-<full commit SHA>, pushed
 #                           -> release  the new version is written into the repository deployments, from
 #                                       where Argo CD brings it into the cluster
@@ -51,6 +52,11 @@
 # refused, and a key may be set only once across host-values, set-values and secret-values, never
 # together with a key inside it (Helm applies --set-file after every --set-string); an empty value
 # (a variable or secret that is not set) stops the deploy (the test job warns and drops the line).
+#
+# Step "Contracts and migrations work with the version before" (test job, pull requests only). Fails
+# when the service's own OpenAPI files break a client of the base branch or a migration that has
+# run was changed, unless the finding is listed with a reason in contracts/accepted-breaks.txt, and
+# when a new migration takes away what the version before needs without a "-- contract:" line.
 #
 # Step "Prod values hold no local address" (test job). Renders .Values exactly as the deploy
 # passes them and fails on a string value holding a loopback or unspecified address (localhost and
@@ -260,6 +266,7 @@ env:
   KUBECTL_VERSION: v1.35.10 # minor version of the cluster
   ACTIONLINT_IMAGE: docker.io/rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+  OASDIFF_IMAGE: docker.io/tufin/oasdiff:v1.46.0@sha256:67581554d27e2ea46d16723da327be473d4d5480541f57dabb91fee8a7ae06cf
 
 jobs:
   test:
@@ -284,10 +291,117 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2 # a pull request's merge commit and its base, for the comparison below
           persist-credentials: false
 
       - name: Lint the workflows (actionlint with shellcheck)
         run: docker run --rm -v "$PWD":/repo -w /repo "$ACTIONLINT_IMAGE" -color
+
+      - name: Contracts and migrations work with the version before
+        # During an update two versions run on one database and serve the same clients. HEAD is the merge
+        # of the pull request and HEAD^1 its base, so what others merged meanwhile is no difference.
+        if: github.event_name == 'pull_request'
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          git rev-parse --verify --quiet HEAD^2 > /dev/null || die "HEAD is not the merge commit of a pull request"
+          base=$(git rev-parse HEAD^1)
+          # Intended breaks, one "FINDING # REASON" per line. Only lines this pull request adds count, so
+          # an old one never covers a new break.
+          accepted_file=contracts/accepted-breaks.txt
+          declare -A accepted=()
+          while IFS= read -r line; do
+            line=${line%$'\r'}
+            if [[ -z "${line//[[:space:]]/}" || "$line" == '#'* ]]; then continue; fi
+            [[ "$line" == *' # '*[![:space:]]* ]] || die "$accepted_file: a line without a reason (FINDING # REASON): $line"
+            accepted["${line%% # *}"]=${line#* # }
+          done < <(git diff --unified=0 "$base" HEAD -- "$accepted_file" | sed -n '/^+++ /d; s/^+//p')
+          bad=0
+          refuse() { # file, message
+            echo "::error file=$1::${2//%/%25}"
+            bad=$((bad + 1))
+          }
+          to_accept=()
+          report() { # file, finding, what to do about it
+            if [[ -n "${accepted[$2]+listed}" ]]; then
+              echo "Accepted: $2 (${accepted[$2]})"
+            else
+              refuse "$1" "$2${3:+; $3}"
+              to_accept+=("$2")
+            fi
+          }
+
+          # The service's own contracts by name; any other *.openapi.yaml describes a service it calls.
+          for file in contracts/openapi.yaml contracts/internal.openapi.yaml; do
+            git cat-file -e "$base:$file" 2> /dev/null || continue # none, or a new one without clients
+            if ! git cat-file -e "HEAD:$file" 2> /dev/null; then report "$file" "$file removed"; continue; fi
+            if git diff --quiet "$base" HEAD -- "$file"; then continue; fi
+            echo "Comparing $file with the base"
+            git show "$base:$file" > "$RUNNER_TEMP/base.yaml"
+            # No network and no external $ref: the file may come from a fork. --flatten-allof, or a schema
+            # moved into an allOf reads as removed.
+            docker run --rm --network none -v "$RUNNER_TEMP/base.yaml":/base.yaml:ro -v "$PWD/$file":/head.yaml:ro \
+              "$OASDIFF_IMAGE" breaking --flatten-allof --allow-external-refs=false -f json /base.yaml /head.yaml \
+              > "$RUNNER_TEMP/findings.json" || die "oasdiff could not compare $file with the base"
+            jq -r '.[] | "\(.level) \([.operation // .section, .path // empty, .text] | join(" ") | gsub("\\s+"; " "))"' \
+              "$RUNNER_TEMP/findings.json" > "$RUNNER_TEMP/findings"
+            while read -r level finding; do
+              if (( level >= 3 )); then report "$file" "$finding"; else echo "::warning file=$file::${finding//%/%25}"; fi
+            done < "$RUNNER_TEMP/findings"
+          done
+
+          # The services keep a checksum of every migration they ran and do not start when its file changed,
+          # be it in a comment.
+          new=()
+          while IFS=$'\t' read -r status file; do
+            case $status in
+              A) [[ -f "$file" ]] || die "a migration with an unusual file name: $file"; new+=("$file") ;;
+              D) report "$file" "$file removed" "it has run already, and a renamed one would run again" ;;
+              *) report "$file" "$file changed" "it has run already, so the change belongs in a new file" ;;
+            esac
+          done < <(git diff --name-status --no-renames "$base" HEAD -- 'migrations/*.sql') # * matches folders too
+          if (( ${#new[@]} > 0 )); then
+            echo "New migrations: ${new[*]}"
+            # Judges the text, clause by clause, without comments, strings and parentheses (the columns of a new
+            # table, checks). A table that these files create is new to the version before as well.
+            perl -0777 -ne '
+              s{("[^"]*")|--[^\n]*|/\*.*?\*/|\x27[^\x27]*\x27}{$1 // " "}gse;
+              1 while s/\([^()]*\)/ /g;
+              s/\s+/ /g;
+              push @statements, [$ARGV, s/^ //r] for split /;/;
+              END {
+                my @breaks = (
+                  qr/\bDROP (?!(?:NOT NULL|INDEX|CONSTRAINT)\b)\S/i,
+                  qr/\b(?:RENAME|SET SCHEMA|SET NOT NULL|ENABLE ROW LEVEL SECURITY)\b/i,
+                  qr/\bALTER (?:COLUMN )?\S+ (?:SET DATA )?TYPE\b/i,
+                  qr/\bADD (?!.*\b(?:DEFAULT|GENERATED|\w*SERIAL)\b).*\bNOT NULL\b/i, # its inserts leave the column out
+                );
+                for (@statements) {
+                  $created{lc $1} = 1 if $_->[1] =~ /^CREATE (?:\w+ )?TABLE (?:IF NOT EXISTS )?(\S+)/i;
+                }
+                for (@statements) {
+                  my ($file, $statement) = @$_;
+                  next if $statement =~ /^ALTER TABLE (?:IF EXISTS )?(?:ONLY )?(\S+)/i && $created{lc $1};
+                  for my $clause (split /,/, $statement) {
+                    $clause =~ s/^ | $//g;
+                    print "$file\t$clause\n" if grep { $clause =~ $_ } @breaks;
+                  }
+                }
+              }' "${new[@]}" > "$RUNNER_TEMP/clauses"
+            while IFS=$'\t' read -r file clause; do
+              why=$(grep -m1 -oP '^\s*-- contract:\s*\K\S.*' "$file" || true)
+              if [[ -n "$why" ]]; then
+                echo "Accepted: $file, $clause ($why)"
+              else
+                refuse "$file" "$clause: the version before may fail on this; if it no longer needs the old state, say why in a line \"-- contract: <why>\" of this file"
+              fi
+            done < "$RUNNER_TEMP/clauses"
+          fi
+
+          if (( ${#to_accept[@]} > 0 )); then
+            echo "If the break is intended, add these lines to $accepted_file, each with its reason:"
+            printf '%s # <reason>\n' "${to_accept[@]}"
+          fi
+          (( bad == 0 )) || die "the version before does not work with this (findings: $bad): add the new beside the old and take the old away once nobody uses it (README of RSO-ekipa10/.github, \"Contracts and migrations work with the version before\")"
 
       # Node.js steps, up to the reports: only for a service with code (build-image: true).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -827,6 +941,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # For a Dockerfile with "ARG VERSION"; the others ignore it with a warning in the log.
+          build-args: VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
