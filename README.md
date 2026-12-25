@@ -218,16 +218,25 @@ Unchanged: the job ids (`pipeline / test` stays the required check), the events,
 
 A change goes through a pull request whose check `actionlint` passes. This repository has no branch ruleset, so nothing enforces it yet. Worth adding later: a ruleset on the default branch that requires a pull request and the check `actionlint`, and a tag ruleset that keeps `v*` tags from being moved or deleted.
 
-A reviewed change on `main` gets a release tag (`vX.Y.Z`). The services will pin the shared workflow to the commit SHA of a release tag, so a change reaches a service only when its Dependabot pull request (or a manual bump) is merged. Until then the services call `@main` and every merge here reaches them at their next run. Pinning to a tag:
+A caller pins the shared workflow to the commit SHA of a release tag, so a change on `main` reaches no service by itself (a caller with `@main` gets every merge at its next run). It goes out one repository at a time:
+
+1. Merge it here and tag the merge commit: `git tag -a vX.Y.Z <sha> -m "Shared pipeline vX.Y.Z"`, then `git push origin vX.Y.Z`. A new input or check raises the minor number; a change that a caller has to follow raises the major one.
+2. Dependabot opens a pull request with the new pin in every caller (weekly; *Insights > Dependency graph > Dependabot > Check for updates* does it at once).
+3. Merge it first in one caller that few others depend on, for example `payment-provider`, and watch its run on `main` through to the release. Then the others.
+4. Something is wrong: revert the pin in the callers that have it. The others never saw the change.
+
+The pin by hand:
 
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
+
+A tag can be moved, a commit SHA cannot, so the comment is only for people and for Dependabot.
 
 GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `release`, `release-client-id`, `integration-tests`, `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secrets `release-app-key` and `secret-values`.
 
 ### Tool versions
 
-Dependabot only moves pinned actions (and, in the services, the pinned shared workflow). It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE`, `KUBECONFORM_IMAGE` and `OASDIFF_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
+Dependabot only moves pinned actions and, in the services, the pin of the shared workflow. It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE`, `KUBECONFORM_IMAGE` and `OASDIFF_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
 
 ```sh
 docker buildx imagetools inspect docker.io/rhysd/actionlint:<tag> --format '{{.Manifest.Digest}}'
