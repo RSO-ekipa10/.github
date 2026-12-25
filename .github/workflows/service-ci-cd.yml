@@ -715,24 +715,40 @@ jobs:
             echo "chart $chart $version ($digest): release $release in $ns, values file $values"
           done
 
+      - name: Schema check that asks again
+        # GitHub sometimes refuses the schemas for a moment. Only that is tried again, not a manifest with a mistake.
+        run: |
+          cat > "$RUNNER_TEMP/match-schemas" <<'EOS'
+          #!/usr/bin/env bash
+          manifests=$(cat)
+          for pause in 10 30 0; do
+            result=$(docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary -ignore-missing-schemas - <<< "$manifests") \
+              && { echo "$result"; exit 0; }
+            grep -q 'failed downloading schema' <<< "$result" || break
+            sleep "$pause"
+          done
+          echo "$result"
+          exit 1
+          EOS
+          chmod +x "$RUNNER_TEMP/match-schemas"
+
       - name: Prerequisites match the schemas
         # The kubeconform options of the repository's own chart below; charts with --include-crds,
         # so the CRDs of their crds/ folder are checked too.
         if: inputs.prerequisite-manifests != '' || inputs.prerequisite-charts != ''
         run: |
-          validate() { docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary -ignore-missing-schemas -; }
           while IFS=$'\t' read -r -u 3 kind a b c d e; do
             case $kind in
               manifest) # a: downloaded file, b: its URL
                 echo "::group::manifest $b"
-                validate < "$a"
+                "$RUNNER_TEMP/match-schemas" < "$a"
                 echo "::endgroup::"
                 ;;
               chart) # a: release, b: namespace, c: verified archive, d: values file or -, e: chart and version
                 values_args=()
                 if [[ "$d" != - ]]; then values_args=(-f "$d"); fi
                 echo "::group::$e as release $a in $b"
-                helm template "$a" "$c" -n "$b" --include-crds "${values_args[@]}" | validate
+                helm template "$a" "$c" -n "$b" --include-crds "${values_args[@]}" | "$RUNNER_TEMP/match-schemas"
                 echo "::endgroup::"
                 ;;
             esac
@@ -755,7 +771,7 @@ jobs:
             args+=("${image_args[@]}")
             helm lint "$CHART" -f "$values" "${args[@]}"
             helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$values" "${args[@]}" \
-              | docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary -ignore-missing-schemas -
+              | "$RUNNER_TEMP/match-schemas"
             echo "::endgroup::"
           done
 
