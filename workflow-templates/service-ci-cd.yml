@@ -35,11 +35,8 @@ jobs:
     permissions:
       contents: read
       id-token: write # not used with release, but GitHub refuses the call without it
-    # Pin to the commit SHA of the newest release tag of the shared workflow, with the tag as a
-    # comment (gh api repos/RSO-ekipa10/.github/commits/<tag> --jq .sha):
-    #   uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # <tag>
-    # @main only until the first release tag exists.
-    uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@main
+    # The commit of a release tag, never @main; Dependabot proposes the next one.
+    uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@55c0df34b911a74c9abae1992c50454f994b89c1 # v1.9.0
     with:
       service: ${{ github.event.repository.name }}
       dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
