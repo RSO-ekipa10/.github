@@ -216,7 +216,7 @@ Unchanged: the job ids (`pipeline / test` stays the required check), the events,
 
 ## Changing the pipeline
 
-A change goes through a pull request whose check `actionlint` passes. This repository has no branch ruleset, so nothing enforces it yet. Worth adding later: a ruleset on the default branch that requires a pull request and the check `actionlint`, and a tag ruleset that keeps `v*` tags from being moved or deleted.
+A change goes through a pull request whose check `actionlint` passes, and a release tag (`v*`) can be made but not moved or deleted. Two rulesets enforce that; they are in `envs/prod/github.tf` of the repository `infrastructure`.
 
 A caller pins the shared workflow to the commit SHA of a release tag, so a change on `main` reaches no service by itself (a caller with `@main` gets every merge at its next run). It goes out one repository at a time:
 
