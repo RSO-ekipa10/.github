@@ -1000,7 +1000,7 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      # Two runs of one repository write the same file: one after the other, and the newest commit wins.
+      # Two runs of one repository write the same file: one after the other, and the newest commit wins ("Write the version").
       group: release-${{ github.repository }}
       cancel-in-progress: false
     env:
@@ -1118,6 +1118,7 @@ jobs:
         id: write
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          OWN_TOKEN: ${{ github.token }} # the other one sees only deployments
           TARGET: ${{ github.repository_owner }}/deployments
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
@@ -1144,27 +1145,46 @@ jobs:
           cat "$file"
 
           path="apps/versions/$SERVICE.yaml"
-          # GitHub refuses the write when somebody else changed the file or the branch in between: read
-          # it again and repeat. Other services write other files, so nothing of theirs is lost.
+          # GitHub refuses the write when somebody else changed the file or the branch in between, and now and then it does
+          # not answer at all: read again and repeat. A repeat does no harm, since the write names the file it replaces.
+          # Other services write other files, so nothing of theirs is lost.
           for attempt in 1 2 3 4 5 6; do
-            current=$(gh api "repos/$TARGET/contents/$path?ref=main" --jq '.sha + " " + (.content | gsub("\n"; ""))' 2> "$RUNNER_TEMP/read.err") || {
-              grep -q 'HTTP 404' "$RUNNER_TEMP/read.err" || { cat "$RUNNER_TEMP/read.err" >&2; exit 1; }
+            if (( attempt > 1 )); then
+              cat "$RUNNER_TEMP/gh.err" >&2
+              sleep $(( attempt * ${RELEASE_PAUSE:-3} + RANDOM % ${RELEASE_SPREAD:-5} ))
+            fi
+            current=$(gh api "repos/$TARGET/contents/$path?ref=main" --jq '.sha + " " + (.content | gsub("\n"; ""))' 2> "$RUNNER_TEMP/gh.err") || {
+              grep -q 'HTTP 404' "$RUNNER_TEMP/gh.err" || continue
               current=""
             }
-            if [[ -n "$current" ]] && base64 -d <<< "${current#* }" | cmp -s - "$file"; then
-              echo "result=already the version of prod" >> "$GITHUB_OUTPUT"
-              exit 0
+            if [[ -n "$current" ]]; then
+              base64 -d <<< "${current#* }" > "$RUNNER_TEMP/there.yaml"
+              if cmp -s "$RUNNER_TEMP/there.yaml" "$file"; then
+                echo "result=already the version of prod" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              # An old run started once more must not bring its old commit back. Going back is what a manual run is for.
+              there=$(sed -n 's/^revision: *"\{0,1\}\([0-9a-f]\{40\}\).*/\1/p' "$RUNNER_TEMP/there.yaml")
+              if [[ "$GITHUB_EVENT_NAME" == push && -n "$there" && "$there" != "$SHA" ]]; then
+                order=$(GH_TOKEN=$OWN_TOKEN gh api "repos/$GITHUB_REPOSITORY/compare/$there...$SHA" --jq .status 2> "$RUNNER_TEMP/gh.err") || {
+                  grep -q 'HTTP 404' "$RUNNER_TEMP/gh.err" || continue
+                  order=unknown # that commit is gone
+                }
+                if [[ "$order" == behind ]]; then
+                  echo "::warning::prod is at ${there:0:7} already, which is newer than ${SHA:0:7}: nothing was released"
+                  echo "result=nothing: prod has the newer ${there:0:7}" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
             fi
             args=(-f "message=Release $SERVICE ${SHA:0:7}" -f branch=main -f "content=$(base64 -w 0 "$file")")
             [[ -z "$current" ]] || args+=(-f "sha=${current%% *}")
-            if commit=$(gh api -X PUT "repos/$TARGET/contents/$path" "${args[@]}" --jq .commit.html_url 2> "$RUNNER_TEMP/write.err"); then
+            if commit=$(gh api -X PUT "repos/$TARGET/contents/$path" "${args[@]}" --jq .commit.html_url 2> "$RUNNER_TEMP/gh.err"); then
               echo "result=$commit" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            grep -qE 'HTTP (409|422)' "$RUNNER_TEMP/write.err" || { cat "$RUNNER_TEMP/write.err" >&2; exit 1; }
-            sleep $(( attempt * 2 + RANDOM % 5 ))
           done
-          cat "$RUNNER_TEMP/write.err" >&2
+          cat "$RUNNER_TEMP/gh.err" >&2
           echo "::error::could not write $path into $TARGET after $attempt attempts"
           exit 1
 
