@@ -33,7 +33,7 @@ parameters:   # what "--set-string" is for Helm
 ```
 
 - The caller passes `release-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}` and the secret `release-app-key: ${{ secrets.RELEASE_APP_KEY }}`: a GitHub App of the organization that may write into `deployments` and nowhere else. Each run gets a token for an hour.
-- The write names the file it replaces, so two runs never overwrite each other unseen: when GitHub refuses it because something changed in between, the job reads the file again and repeats, six times at most. A version that is there already is not written again.
+- The write names the file it replaces, so two runs never overwrite each other unseen: when GitHub refuses it because something changed in between, the job reads the file again and repeats, six times at most. The same after any other failure of GitHub. A version that is there already is not written again.
 - `host-values` work as below. `set-values` and `secret-values` are refused, because the file is public.
 - To take prod back, run the workflow by hand with the older `sha`, or revert the commit in `deployments`. A version whose smoke test fails is taken back by `deployments` itself.
 - The smoke test needs Argo CD's hook next to Helm's ("What a service repository needs").
@@ -45,7 +45,7 @@ A caller without `release` deploys with Helm from the job `deploy`: `helm upgrad
 
 The deploy logs in to Azure with OIDC (no stored cloud password), runs in the GitHub environment `production` (only `main` may deploy) and never runs two deploys of one service at the same time. If an earlier deploy was interrupted and left the Helm release stuck in `pending-*`, it stops before changing anything and prints the command that fixes it.
 
-Queued runs: a newer push to a pull request cancels its older run. On `main` (pushes and manual runs) a newer run never cancels a running one, but GitHub keeps only one waiting run per group: a newer run replaces the waiting one, so the newest commit wins. A replaced merge is not built (it shows as cancelled) and its changes ship with the newer commit. A manual run from another branch has its own group and deploys nothing.
+Queued runs: a newer push to a pull request cancels its older run. On `main` (pushes and manual runs) a newer run never cancels a running one, but GitHub keeps only one waiting run per group: a newer run replaces the waiting one, so the newest commit wins. An old run of `main` that somebody starts once more (*Re-run*) releases nothing when prod has a newer commit already; going back is what a manual run with an older `sha` is for. A replaced merge is not built (it shows as cancelled) and its changes ship with the newer commit. A manual run from another branch has its own group and deploys nothing.
 
 ### Application settings
 
