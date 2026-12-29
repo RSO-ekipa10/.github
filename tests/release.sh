@@ -16,6 +16,8 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_
 git init --quiet --initial-branch=main "$work/service"
 commit() { git -C "$work/service" commit --quiet --allow-empty --message "$1" && git -C "$work/service" rev-parse HEAD; }
 old=$(commit old) middle=$(commit middle) new=$(commit new)
+git -C "$work/service" checkout --quiet -b beside "$old"
+other=$(commit other)
 
 # Each call takes the next word of "answers": ok, 502, 409 or lost (written, but the answer does not arrive).
 mkdir "$work/bin"
@@ -30,6 +32,9 @@ case $answer in 502 | 409) echo "gh: HTTP $answer" >&2; exit 1 ;; esac
 case "$*" in
   "api -X PUT repos/org/deployments/contents/apps/versions/web.yaml "*)
     [[ "$GH_TOKEN" == app ]] || { echo "gh: HTTP 403" >&2; exit 1; }
+    blob=
+    for field in "$@"; do case $field in sha=*) blob=${field#sha=} ;; esac; done
+    if [[ -e "$FAKE/there.yaml" && "$blob" != blob ]]; then echo "gh: \"sha\" was not supplied (HTTP 422)" >&2; exit 1; fi
     for field in "$@"; do case $field in content=*) base64 -d <<< "${field#content=}" > "$FAKE/there.yaml" ;; esac; done
     if [[ $answer == lost ]]; then echo "error connecting to api.github.com" >&2; exit 1; fi
     echo https://github.com/org/deployments/commit/1 ;;
@@ -40,7 +45,9 @@ case "$*" in
     [[ "$GH_TOKEN" == own ]] || { echo "gh: HTTP 403" >&2; exit 1; }
     range=${2##*/} base=${range%%...*} head=${range##*...}
     if ! git -C "$FAKE/service" cat-file -e "$base^{commit}" 2> /dev/null; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
-    if git -C "$FAKE/service" merge-base --is-ancestor "$base" "$head"; then echo ahead; else echo behind; fi ;;
+    if git -C "$FAKE/service" merge-base --is-ancestor "$base" "$head"; then echo ahead
+    elif git -C "$FAKE/service" merge-base --is-ancestor "$head" "$base"; then echo behind
+    else echo diverged; fi ;;
   *) echo "not expected: gh $*" >&2; exit 2 ;;
 esac
 EOF
@@ -52,7 +59,7 @@ try() {
   shift 6
   rm -rf "$work/there.yaml" "$work/temp"
   mkdir "$work/temp"
-  : > "$work/temp/host-args"
+  printf '%s\0' --set-string env.AUTH_ISSUER=https://chance.example/realms/chance > "$work/temp/host-args"
   if [[ "$before" != none ]]; then printf 'revision: %s\nparameters: []\n' "$before" > "$work/there.yaml"; fi
   : > "$work/answers"
   if (($# > 0)); then printf '%s\n' "$@" > "$work/answers"; fi
@@ -60,6 +67,15 @@ try() {
     GH_TOKEN=app OWN_TOKEN=own TARGET=org/deployments SERVICE=web SHA=$sha WITH_IMAGE=true IMAGE=docker.io/org/web DIGEST=sha256:1 RELEASE_PAUSE=0 RELEASE_SPREAD=1 \
     bash --noprofile --norc -eo pipefail "$work/step.sh" > "$work/output" 2>&1 || got=$?
   there=$(sed -n 's/^revision: //p' "$work/there.yaml" 2> /dev/null || true)
+  # Everything prod starts with: the image that was tested, by its digest, and the host values.
+  if [[ "$there" == "$sha" ]] && ! diff - <(yq '.parameters[] | .name + "=" + .value + " " + (.forceString | tostring)' "$work/there.yaml") > "$work/output" << END; then
+image.repository=docker.io/org/web true
+image.tag=sha-$sha true
+image.digest=sha256:1 true
+env.AUTH_ISSUER=https://chance.example/realms/chance true
+END
+    there="$there with other parameters"
+  fi
   if [[ "$got" == "$code" && "$there" == "$after" ]] && { ((code != 0)) || grep -q '^result=' "$work/temp/output"; }; then
     echo "ok  $what"
   else
@@ -74,6 +90,8 @@ try 0 "$old" "a manual run may go back" workflow_dispatch "$old" "$new"
 try 0 "$new" "a commit that failed and was taken back, released once more" push "$new" "$old"
 try 0 "$new" "the version there is from a history that is gone" push "$new" "$(printf 'a%.0s' {1..40})"
 try 0 "$new" "GitHub does not answer the read, the comparison and the write" push "$new" "$middle" 502 ok 502 ok ok 502
+try 0 "$new" "GitHub does not answer the comparison of an old run" push "$middle" "$new" ok 502
+try 0 "$other" "the version there is from a branch beside this one" push "$other" "$new"
 try 0 "$new" "another commit at the same moment" push "$new" "$middle" ok ok 409
 try 0 "$new" "the write got through and only its answer was lost" push "$new" "$middle" ok ok lost
 try 1 "$middle" "a GitHub that stays away ends red" push "$new" "$middle" 502 502 502 502 502 502
