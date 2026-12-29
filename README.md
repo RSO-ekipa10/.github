@@ -121,7 +121,7 @@ During an update two versions of a service run on one database and answer the sa
 | `DROP` of anything but an index, a constraint or a `NOT NULL` | reads or writes what is gone |
 | `RENAME`, `SET SCHEMA`, `ALTER COLUMN ... TYPE` | does not find it, or finds another type |
 | `SET NOT NULL`, or a new `NOT NULL` column without a default | leaves the column empty in its inserts |
-| `ENABLE ROW LEVEL SECURITY` | does not name the tenant the policies ask for, so it finds no rows |
+| `ENABLE ROW LEVEL SECURITY`, and `FORCE` for the owner of the table | does not name the tenant the policies ask for, so it finds no rows |
 
 A table that the same pull request creates may be altered freely. The reason is a comment in the file, which also counts for its other statements:
 
@@ -146,7 +146,9 @@ A line counts only in the pull request that adds it, so it is reviewed with its 
 - `.proto` files (`trading` runs `buf breaking` on its own), and behaviour that changes behind the same contract
 - a contract split over several files: a `$ref` into another file is refused
 - a new constraint, unique index or trigger that refuses what the version before writes, and a dropped constraint it relied on (`ON CONFLICT`)
-- what a migration does to the rows (`UPDATE`, `DELETE`), how long it locks a table, and SQL put together in a string (`EXECUTE`)
+- a right or a row that is taken away: `REVOKE`, a new or narrower policy on an old table
+- what a migration does to the rows (`UPDATE`, `DELETE`, `TRUNCATE`), how long it locks a table, and SQL put together in a string (`EXECUTE`)
+- a GraphQL schema (`market-data`)
 - whether a reason is true: that is for the review
 
 The contract comparison before a push:

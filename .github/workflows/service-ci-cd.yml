@@ -371,7 +371,7 @@ jobs:
               END {
                 my @breaks = (
                   qr/\bDROP (?!(?:NOT NULL|INDEX|CONSTRAINT)\b)\S/i,
-                  qr/\b(?:RENAME|SET SCHEMA|SET NOT NULL|ENABLE ROW LEVEL SECURITY)\b/i,
+                  qr/\b(?:RENAME|SET SCHEMA|SET NOT NULL|(?:ENABLE|FORCE) ROW LEVEL SECURITY)\b/i,
                   qr/\bALTER (?:COLUMN )?\S+ (?:SET DATA )?TYPE\b/i,
                   qr/\bADD (?!.*\b(?:DEFAULT|GENERATED|\w*SERIAL)\b).*\bNOT NULL\b/i, # its inserts leave the column out
                 );
