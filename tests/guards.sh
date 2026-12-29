@@ -44,6 +44,9 @@ for job in release deploy; do
     || wrong "the job $job goes on without the public host"
 done
 
+[[ "$(yq '.jobs.test.steps[] | select(.uses == "actions/upload-artifact*") | .continue-on-error' "$flow")" == true ]] \
+  || wrong "a report that cannot be uploaded stops the release"
+
 step test "A manual run starts on main"
 try 1 "a manual run on a branch" "only from main"
 
