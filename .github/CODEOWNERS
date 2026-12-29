@@ -1,3 +1,3 @@
-# The shared pipeline deploys every service to prod, so a change needs the other team member's review.
+# The shared pipeline releases every service to prod, so a change asks the other team member for a review.
 /.github/ @radov02 @DominikkMaximus
 /workflow-templates/ @radov02 @DominikkMaximus

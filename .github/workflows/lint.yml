@@ -38,6 +38,9 @@ jobs:
           shellcheck tests/*.sh
           bash tests/release.sh
 
+      - name: Nothing gets into prod past a test, a rule or main
+        run: bash tests/guards.sh
+
       - name: Starter workflow metadata is valid JSON
         run: jq empty workflow-templates/*.properties.json
 

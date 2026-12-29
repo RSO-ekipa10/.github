@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read
       id-token: write # not used with release, but GitHub refuses the call without it
-    # The commit of a release tag, never @main; Dependabot proposes the next one.
+    # The commit of a release tag, never @main.
     uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@8c414eeda0a36c58d34b67a104511c76c5ee4a15 # v1.9.3
     with:
       service: ${{ github.event.repository.name }}

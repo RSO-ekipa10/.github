@@ -270,11 +270,18 @@ env:
 
 jobs:
   test:
-    # A manual run redeploys an image that was tested and built on main already.
-    if: github.event_name != 'workflow_dispatch'
+    # A manual run on main redeploys an image that was tested and built there already. On a branch the job runs and refuses,
+    # since GitHub counts a skipped required check as a passed one, even on a commit whose tests have failed.
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: A manual run starts on main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          echo "::error::A manual run only releases, and only from main. The tests of a branch run in its pull request."
+          exit 1
+
       - name: Check the inputs
         # No image name check here: Dependabot and fork pull requests have no organization settings.
         env:
@@ -371,7 +378,7 @@ jobs:
               END {
                 my @breaks = (
                   qr/\bDROP (?!(?:NOT NULL|INDEX|CONSTRAINT)\b)\S/i,
-                  qr/\b(?:RENAME|SET SCHEMA|SET NOT NULL|ENABLE ROW LEVEL SECURITY)\b/i,
+                  qr/\b(?:RENAME|SET SCHEMA|SET NOT NULL|(?:ENABLE|FORCE) ROW LEVEL SECURITY)\b/i,
                   qr/\bALTER (?:COLUMN )?\S+ (?:SET DATA )?TYPE\b/i,
                   qr/\bADD (?!.*\b(?:DEFAULT|GENERATED|\w*SERIAL)\b).*\bNOT NULL\b/i, # its inserts leave the column out
                 );
@@ -788,6 +795,13 @@ jobs:
               | "$RUNNER_TEMP/match-schemas"
             echo "::endgroup::"
           done
+          # Only the repository deployments switches the canary on. Without this its templates would be rendered there first.
+          if [[ "$(yq '.canary | has("enabled")' "$CHART/values.yaml")" == true ]]; then
+            echo "::group::$VALUES_FILE with the canary"
+            helm template "$SERVICE" "$CHART" -n "$NAMESPACE" -f "$VALUES_FILE" "${host_args[@]}" "${image_args[@]}" --set canary.enabled=true \
+              | "$RUNNER_TEMP/match-schemas"
+            echo "::endgroup::"
+          fi
 
       - name: Prod values hold no local address
         # Reads the values exactly as the deploy passes them (the chart's values.yaml, the prod values
@@ -1195,6 +1209,8 @@ jobs:
         run: |
           image_row="\`$IMAGE@$DIGEST\`"
           [[ "$WITH_IMAGE" == true ]] || image_row="none (a chart without an image)"
+          next="Argo CD brings it into the cluster within a few minutes, or at the next start of the cluster."
+          if [[ "$RESULT" == nothing* ]]; then next="The cluster keeps what it has. To go back on purpose, start the workflow by hand with this commit."; fi
           cat >> "$GITHUB_STEP_SUMMARY" << EOF
           ### Release of $SERVICE
 
@@ -1204,7 +1220,7 @@ jobs:
           | Image | $image_row |
           | Written | $RESULT |
 
-          Argo CD brings it into the cluster within a few minutes, or at the next start of the cluster.
+          $next
           EOF
 
   deploy:
