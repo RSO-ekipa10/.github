@@ -33,6 +33,9 @@ condition() { yq ".jobs.$1.if" "$flow" | tr -s ' \n' ' '; }
 for part in "github.event_name == 'push'" "github.ref == 'refs/heads/main'"; do
   [[ "$(condition build)" == *"$part"* ]] || wrong "the job build no longer asks for $part"
 done
+[[ "$(condition test)" == "github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main'"* ]] \
+  || wrong "a manual run on a branch skips the tests, which counts as passed"
+[[ "$(yq '.jobs.test.steps[0].if' "$flow")" == "github.event_name == 'workflow_dispatch'" ]] || wrong "the tests no longer begin by refusing a manual run"
 [[ "$(yq '.jobs.build.needs' "$flow")" == *test* ]] || wrong "images are built without waiting for the tests"
 for job in release deploy; do
   [[ "$(condition "$job")" == *"github.ref == 'refs/heads/main' && ( (github.event_name == 'push' && needs.test.result == 'success' && (needs.build.result == 'success' || !inputs.build-image)) || github.event_name == 'workflow_dispatch')"* ]] \
@@ -40,6 +43,9 @@ for job in release deploy; do
   [[ "$(yq ".jobs.$job.steps[] | select(.name == \"Host-dependent values (prod)\") | .env.REQUIRE_HOST" "$flow")" == true ]] \
     || wrong "the job $job goes on without the public host"
 done
+
+step test "A manual run starts on main"
+try 1 "a manual run on a branch" "only from main"
 
 step test "Check the inputs"
 try 0 "a plain service" "" SERVICE=web NAMESPACE=prod RELEASE=true MORE_VALUES=false

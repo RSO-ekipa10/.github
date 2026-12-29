@@ -270,11 +270,18 @@ env:
 
 jobs:
   test:
-    # A manual run redeploys an image that was tested and built on main already.
-    if: github.event_name != 'workflow_dispatch'
+    # A manual run on main redeploys an image that was tested and built there already. On a branch the job runs and refuses,
+    # since GitHub counts a skipped required check as a passed one, even on a commit whose tests have failed.
+    if: github.event_name != 'workflow_dispatch' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: A manual run starts on main
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          echo "::error::A manual run only releases, and only from main. The tests of a branch run in its pull request."
+          exit 1
+
       - name: Check the inputs
         # No image name check here: Dependabot and fork pull requests have no organization settings.
         env:

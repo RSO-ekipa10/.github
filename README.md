@@ -19,7 +19,7 @@ Every service has a short `.github/workflows/ci-cd.yml` with a single job, `pipe
 |---|---|---|
 | Pull request | `test` | workflow lint, a check that contracts and migrations work with the version before, `npm ci`, lint, type check, unit tests with coverage (kept as the artifact `test-reports`), the integration tests where a service asks for them (`integration-tests: true`), `helm lint` and a schema check of the chart with the dev and prod values, a check that the prod values hold no local address, image build without a push |
 | Push to `main` | `test` → `build` → `release` | the image is built once and pushed to Docker Hub as `sha-<full commit SHA>`; the new version (this commit's chart and exactly that image, by digest) is written into the repository [`deployments`](https://github.com/RSO-ekipa10/deployments), from where Argo CD brings it into the cluster |
-| Manual run (`workflow_dispatch`) | `release` | releases the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub |
+| Manual run (`workflow_dispatch`) | `release` | releases the image of an earlier commit of `main` again (input `sha`) without building it; the commit must be on `main` and its image on Docker Hub. Started on another branch it fails, since a skipped `pipeline / test` would count as a passed one |
 
 ### Releasing a version (`release`)
 
