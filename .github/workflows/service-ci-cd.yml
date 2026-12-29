@@ -1202,6 +1202,8 @@ jobs:
         run: |
           image_row="\`$IMAGE@$DIGEST\`"
           [[ "$WITH_IMAGE" == true ]] || image_row="none (a chart without an image)"
+          next="Argo CD brings it into the cluster within a few minutes, or at the next start of the cluster."
+          if [[ "$RESULT" == nothing* ]]; then next="The cluster keeps what it has. To go back on purpose, start the workflow by hand with this commit."; fi
           cat >> "$GITHUB_STEP_SUMMARY" << EOF
           ### Release of $SERVICE
 
@@ -1211,7 +1213,7 @@ jobs:
           | Image | $image_row |
           | Written | $RESULT |
 
-          Argo CD brings it into the cluster within a few minutes, or at the next start of the cluster.
+          $next
           EOF
 
   deploy:

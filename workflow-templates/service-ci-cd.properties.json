@@ -1,6 +1,6 @@
 {
   "name": "Chance service CI/CD",
-  "description": "Runs the shared pipeline: checks on pull requests; on main one image build pushed to Docker Hub and a Helm deploy to AKS with a smoke test and rollback.",
+  "description": "Runs the shared pipeline: checks on pull requests; on main one image build pushed to Docker Hub and the version written into the repository deployments, from where Argo CD brings it to prod.",
   "iconName": "octicon rocket",
   "categories": [
     "Continuous integration",

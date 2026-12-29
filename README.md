@@ -35,7 +35,7 @@ parameters:   # what "--set-string" is for Helm
 - The caller passes `release-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}` and the secret `release-app-key: ${{ secrets.RELEASE_APP_KEY }}`: a GitHub App of the organization that may write into `deployments` and nowhere else. Each run gets a token for an hour.
 - The write names the file it replaces, so two runs never overwrite each other unseen: when GitHub refuses it because something changed in between, the job reads the file again and repeats, six times at most. The same after any other failure of GitHub. A version that is there already is not written again.
 - `host-values` work as below. `set-values` and `secret-values` are refused, because the file is public.
-- To take prod back, run the workflow by hand with the older `sha`, or revert the commit in `deployments`. A version whose smoke test fails is taken back by `deployments` itself.
+- To take prod back, revert the commit in `deployments`, or run the workflow by hand with the older `sha`. The second way takes the chart of that commit with the `host-values` of today, so after a change of those only the first one is right. A version whose smoke test fails is taken back by `deployments` itself.
 - The smoke test needs Argo CD's hook next to Helm's ("What a service repository needs").
 - The caller keeps `id-token: write`: GitHub refuses the call when any job of this workflow asks for more than the caller grants, also one that is skipped.
 
@@ -74,7 +74,7 @@ Values such as the token issuer (`https://<host>/realms/chance`), Keycloak's own
 
 ### More prod values from organization variables and secrets (`set-values`, `secret-values`)
 
-A chart value that is not host-based but must not be a literal in a public repository comes, one `KEY=VALUE` per line, from an organization variable through the input `set-values` (the value shows in the public run logs) or from an organization secret through the workflow secret `secret-values` (masked, never on a command line). The gateway passes its ACME contact address as a secret:
+A chart value that is not host-based but must not be a literal in a public repository comes, one `KEY=VALUE` per line, from an organization variable through the input `set-values` (the value shows in the public run logs) or from an organization secret through the workflow secret `secret-values` (masked, never on a command line). Neither works with `release`, where every value stands in a public file, so no service uses them today. A contact address for the certificates would be passed like this:
 
 ```yaml
     secrets:
@@ -159,7 +159,7 @@ docker run --rm -v "$PWD":/repo:ro -w /repo docker.io/tufin/oasdiff:v1.46.0 brea
 
 ### Third-party charts and CRDs before the chart (`prerequisite-manifests`, `prerequisite-charts`)
 
-A repository whose chart needs other parts in the cluster (the gateway: the Gateway API CRDs, cert-manager and Traefik) lists them, and the pipeline installs them before the repository's own chart on every deploy:
+A repository whose chart needs other parts in the cluster (the gateway: the Gateway API CRDs, cert-manager and Traefik) lists them. With `release` the pipeline only checks them, and `deployments` installs the versions its `apps/values.yaml` names, so change both; without it the job `deploy` installs them before the repository's own chart:
 
 ```yaml
     with:
@@ -223,7 +223,7 @@ A change goes through a pull request whose check `actionlint` passes, and a rele
 A caller pins the shared workflow to the commit SHA of a release tag, so a change on `main` reaches no service by itself (a caller with `@main` gets every merge at its next run). It goes out one repository at a time:
 
 1. Merge it here and tag the merge commit: `git tag -a vX.Y.Z <sha> -m "Shared pipeline vX.Y.Z"`, then `git push origin vX.Y.Z`. A new input or check raises the minor number; a change that a caller has to follow raises the major one.
-2. Dependabot opens a pull request with the new pin in every caller (weekly; *Insights > Dependency graph > Dependabot > Check for updates* does it at once).
+2. Move the pin in the callers, by hand as described below: only `deployments`, `infrastructure` and this repository have a Dependabot file, and none of them calls the workflow.
 3. Merge it first in one caller that few others depend on, for example `payment-provider`, and watch its run on `main` through to the release. Then the others.
 4. Something is wrong: revert the pin in the callers that have it. The others never saw the change.
 
@@ -232,13 +232,13 @@ The pin by hand:
 1. `gh api repos/RSO-ekipa10/.github/commits/vX.Y.Z --jq .sha` (the commit SHA, also for an annotated tag)
 2. in the service's `ci-cd.yml`: `uses: RSO-ekipa10/.github/.github/workflows/service-ci-cd.yml@<40-character SHA> # vX.Y.Z`
 
-A tag can be moved, a commit SHA cannot, so the comment is only for people and for Dependabot.
+A tag can be moved, a commit SHA cannot, so the comment is only for people.
 
 GitHub refuses a caller that passes an input the pinned commit does not have ("Invalid input"): the input `build-image` exists from the commit that added it, so a caller with `build-image: false` points at that commit or a later one. The same holds for `release`, `release-client-id`, `integration-tests`, `public-host`, `host-values`, `set-values`, `prerequisite-manifests`, `prerequisite-charts` and the secrets `release-app-key` and `secret-values`.
 
 ### Tool versions
 
-Dependabot only moves pinned actions and, in the services, the pin of the shared workflow. It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE`, `KUBECONFORM_IMAGE` and `OASDIFF_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
+Dependabot only moves the pinned actions of this repository. It does not see the tool versions in the `env` blocks: `HELM_VERSION`, `KUBECTL_VERSION`, `ACTIONLINT_IMAGE`, `KUBECONFORM_IMAGE` and `OASDIFF_IMAGE` in `service-ci-cd.yml`, and `ACTIONLINT_IMAGE` in `lint.yml`. Bump them by hand once a month (kubectl also when the cluster is upgraded; Helm stays on 4.x, ADR-047). For an image, look up the digest of the new tag, write `<tag>@<digest>` and let the `actionlint` check of the pull request pass:
 
 ```sh
 docker buildx imagetools inspect docker.io/rhysd/actionlint:<tag> --format '{{.Manifest.Digest}}'
