@@ -443,6 +443,7 @@ jobs:
 
       - name: Keep the test and coverage reports
         if: always() && inputs.build-image
+        continue-on-error: true # a report that GitHub does not take must not stop a release whose tests have passed
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-reports
